@@ -61,7 +61,7 @@ final class HomeViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
         manager.delegate = self
 
         // Suffisant pour rechercher les arrêts à proximité.
-        manager.desiredAccuracy = kCLLocationAccuracyBest
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
 
         // Évite de recevoir énormément de mises à jour identiques.
         manager.distanceFilter = 10
@@ -580,6 +580,14 @@ final class HomeViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
 
     // MARK: - Chargement initial
 
+    func refreshNetworkCatalog() async {
+        guard let catalog = try? await T2CService.shared.refreshedCatalog(), !Task.isCancelled else { return }
+        if stations != catalog.stations { stations = catalog.stations }
+        if lines != catalog.lines { lines = catalog.lines }
+        FavoritesStore.shared.rememberNames(in: stations)
+        if !stations.isEmpty && !lines.isEmpty { errorMessage = nil }
+    }
+
     func load() async {
 
         guard !isLoading else {
@@ -595,52 +603,14 @@ final class HomeViewModel: NSObject, ObservableObject, CLLocationManagerDelegate
             isLoading = false
         }
 
-        // -------------------------
-        // ARRÊTS
-        // -------------------------
-
-        do {
-
-            stations =
-                try await T2CService
-                    .shared
-                    .getStations()
-
-            if stations.isEmpty {
-
-                errorMessage =
-                    "Aucun arrêt disponible dans les données T2C."
-            }
-
-        } catch {
-
-            errorMessage =
-                "Impossible de charger les arrêts T2C. Vérifiez votre connexion et réessayez."
+        if let catalog = try? await T2CService.shared.networkCatalog(), !Task.isCancelled {
+            (lines, stations) = catalog
         }
-
-        // -------------------------
-        // LIGNES
-        // -------------------------
-
-        do {
-
-            lines =
-                try await T2CService
-                    .shared
-                    .getLines()
-
-        } catch {
-
-            if errorMessage == nil {
-
-                errorMessage =
-                    "Impossible de charger les lignes T2C."
-            }
+        guard !Task.isCancelled else { return }
+        FavoritesStore.shared.rememberNames(in: stations)
+        if stations.isEmpty {
+            errorMessage = "Impossible de charger les arrêts T2C. Vérifiez votre connexion et réessayez."
         }
-
-        // -------------------------
-        // INFORMATIONS RÉSEAU
-        // -------------------------
 
         await refreshGlobalAlerts()
 

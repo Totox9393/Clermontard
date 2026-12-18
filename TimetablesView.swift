@@ -36,11 +36,26 @@ struct TimetablesView: View {
                     if !loading && error == nil && visibleLines.isEmpty {
                         ContentUnavailableView("Aucune ligne trouvée", systemImage: "magnifyingglass", description: Text("Essayez un autre nom ou numéro."))
                     }
+                    if !visibleLines.isEmpty {
+                        Text("Appui long sur une ligne pour l’ajouter aux favoris.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(["Favoris", "Tram et lignes principales", "Essentielles", "Structurantes", "Proximité", "Autres lignes"], id: \.self) { category in
                         let group = visibleLines.filter { categoryFor($0) == category }
                         if !group.isEmpty {
                             VStack(alignment: .leading, spacing: 16) {
-                                Text(category).font(.headline)
+                                if category == "Favoris" {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Label("Favoris", systemImage: "star.fill")
+                                            .font(.headline)
+                                        Text("Appui long sur un favori pour le retirer.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } else {
+                                    Text(category).font(.headline)
+                                }
                                 LazyVGrid(columns: columns, spacing: 18) {
                                     ForEach(group) { line in
                                         NavigationLink { LineDetailView(line: line) } label: {

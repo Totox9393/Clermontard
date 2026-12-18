@@ -11,17 +11,23 @@ struct TrafficSummaryView: View {
     @State private var selectedID = ""
 
     private var items: [TrafficItem] {
-        alerts.map {
+        let alertItems = alerts.map {
             TrafficItem(
                 id: "alert-\($0.id)",
                 title: category(for: $0),
                 text: $0.text.isEmpty ? $0.title : $0.text,
                 disruptive: true
             )
-        } + messages.compactMap {
+        }
+        var seen = Set<String>()
+        return (alertItems + messages.compactMap {
             let text = $0.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
             return TrafficItem(id: "message-\($0.id)", title: $0.title, text: text, disruptive: false)
+        }).filter { item in
+            let key = item.text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "fr_FR"))
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return seen.insert(key).inserted
         }
     }
 
@@ -64,6 +70,7 @@ struct TrafficSummaryView: View {
                         .contentShape(Rectangle())
                     }
                         .buttonStyle(.plain)
+                        .padding(.horizontal, 6)
                         .tag(item.id)
                     }
                 }

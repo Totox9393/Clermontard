@@ -21,9 +21,10 @@ struct PassengerAnnouncementItem {
     /// Nom de destination tel qu'il est fourni par T2C.
     let directionName: String
 
-    /// Premier passage confirmé en temps réel.
-    /// nil = aucun passage temps réel annoncé pour cette direction.
-    let nextRealtimeDeparture: Date?
+    /// Premier passage disponible, temps réel prioritaire puis théorique.
+    /// nil = aucun passage annoncé pour cette direction.
+    let nextDeparture: Date?
+    let isTheoretical: Bool
 }
 
 // MARK: - Service audio
@@ -34,6 +35,7 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
 
     private var player: AVAudioPlayer?
     private var pendingAudioData: [Data] = []
+    private let audioSessionQueue = DispatchQueue(label: "fr.clermontard.audio-session")
 
     private override init() {
         super.init()
@@ -78,7 +80,7 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
         let allDirectionsHaveNoRealtimePassage =
             cleanedItems.count > 1
             && cleanedItems.allSatisfy {
-                $0.nextRealtimeDeparture == nil
+                $0.nextDeparture == nil
             }
 
         // Cas particulier : deux directions (ou plus) sans aucun passage.
@@ -106,7 +108,7 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
         // Cas normal : chaque direction est traitée indépendamment.
         for item in cleanedItems {
 
-            if let departure = item.nextRealtimeDeparture {
+            if let departure = item.nextDeparture {
 
                 let minutes = announcedMinutes(
                     until: departure
@@ -141,6 +143,13 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
                     )
                 }
 
+                if item.isTheoretical,
+                   let theoretical = loadDataAsset(
+                    candidatesForCommonAsset("horaire_theorique")
+                   ) {
+                    clips.append(theoretical)
+                }
+
             } else {
 
                 // Une direction précise sans passage.
@@ -168,13 +177,13 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
 
     /// Arrête immédiatement l'annonce en cours et vide la file.
     func stop() {
-
-        pendingAudioData.removeAll()
-
-        player?.stop()
-        player = nil
-
-        deactivateAudioSession()
+        audioSessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingAudioData.removeAll()
+            self.player?.stop()
+            self.player = nil
+            self.deactivateAudioSession()
+        }
     }
 
     // MARK: Lecture séquentielle
@@ -185,10 +194,12 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
             return
         }
 
-        pendingAudioData = clips
-
-        configureAudioSession()
-        playNext()
+        audioSessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingAudioData = clips
+            self.configureAudioSession()
+            self.playNext()
+        }
     }
 
     private func playNext() {
@@ -221,21 +232,23 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
         _ player: AVAudioPlayer,
         successfully flag: Bool
     ) {
-        self.player = nil
-        playNext()
+        audioSessionQueue.async { [weak self] in
+            self?.player = nil
+            self?.playNext()
+        }
     }
 
     func audioPlayerDecodeErrorDidOccur(
         _ player: AVAudioPlayer,
         error: Error?
     ) {
-        self.player = nil
-
-        if let error {
-            print("🔊 ClermonTard : erreur de décodage audio : \(error.localizedDescription)")
+        audioSessionQueue.async { [weak self] in
+            self?.player = nil
+            if let error {
+                print("🔊 ClermonTard : erreur de décodage audio : \(error.localizedDescription)")
+            }
+            self?.playNext()
         }
-
-        playNext()
     }
 
     // MARK: Construction des annonces
@@ -323,6 +336,26 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
             "royatplallard": "RoyatAllard",
             "royatplaceallard": "RoyatAllard",
 
+            "aubierequartierchambon": "AubiereQuartierChambon",
+            "aubierequartierduchambon": "AubiereQuartierChambon",
+            "beaumontplacedarmes": "BeaumontPlaceArmes",
+            "beaumontpldarmes": "BeaumontPlaceArmes",
+            "blanzatclossaintvincent": "BlanzatClosSaintVincent",
+            "blanzatclosstvincent": "BlanzatClosSaintVincent",
+            "champratel": "Champratel",
+            "cournonplandeau": "CournonPlanDeau",
+            "cournonpldeau": "CournonPlanDeau",
+            "cournonplacedeau": "CournonPlanDeau",
+            "cournonplacedeeau": "CournonPlanDeau",
+            "hautdechamaliere": "HautDeChamaliere",
+            "hautdechamalieres": "HautDeChamaliere",
+            "lespistes": "LesPistes",
+            "perignatleshorts": "PerignatLesHorts",
+            "romagnatlessports": "RomagnatLesSports",
+            "tamaris": "Tamaris",
+            "valiere": "Valiere",
+            "zonedesgravanches": "ZoneDesGravanches",
+
             // MARK: Nouvelles destinations / terminus E
             //
             // Important : le mapping dépend uniquement du nom de destination,
@@ -379,7 +412,7 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
             "beaumontpontboissejour": "BeaumontPontDeBoissejour",
 
             "ceyratliberation": "CeyratLiberation",
-            
+
             "europevge": "EuropeVGE",
             "chamaliereseuropevge": "EuropeVGE",
             "europevalerygiscarddestaing": "EuropeVGE",
@@ -549,36 +582,25 @@ final class PassengerAnnouncementService: NSObject, AVAudioPlayerDelegate {
     // MARK: Session audio
 
     private func configureAudioSession() {
-
-        let session =
-            AVAudioSession.sharedInstance()
-
+        let session = AVAudioSession.sharedInstance()
         do {
-            // .playback permet à une annonce explicitement activée
-            // d'être audible comme une vraie annonce voyageurs.
-            // duckOthers baisse temporairement le volume d'une musique en cours.
+            // Toute la chaîne AVAudioSession/AVAudioPlayer s'exécute sur la
+            // file audio afin qu'aucune activation implicite ne bloque l'UI.
             try session.setCategory(
                 .playback,
                 mode: .spokenAudio,
                 options: [.duckOthers]
             )
-
             try session.setActive(true)
-
         } catch {
-            print(
-                "🔊 ClermonTard : impossible d'activer la session audio : \(error.localizedDescription)"
-            )
+            print("🔊 ClermonTard : impossible d'activer la session audio : \(error.localizedDescription)")
         }
     }
 
     private func deactivateAudioSession() {
 
-        let session =
-            AVAudioSession.sharedInstance()
-
         do {
-            try session.setActive(
+            try AVAudioSession.sharedInstance().setActive(
                 false,
                 options: [.notifyOthersOnDeactivation]
             )

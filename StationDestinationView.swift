@@ -84,26 +84,41 @@ private struct StationPassagesView: View {
     let line: T2CLine
     let changeStop: () -> Void
     @State private var trafficUnavailable = false
+    @ObservedObject private var favorites = FavoritesStore.shared
 
     @State private var departures: [T2CDeparture] = []
     @State private var messages: [T2CInfoMessage] = []
     @State private var alerts: [T2CAlert] = []
     @State private var directions: [StationDirection] = []
     @State private var loading = true
+    @State private var refreshing = false
+    @State private var refreshGeneration = UUID()
     @State private var error: String?
     @State private var updatedAt: Date?
+    @State private var failedPlatformIDs: Set<String> = []
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @AppStorage(PassengerAnnouncementSettings.enabledKey)
     private var passengerAnnouncementsEnabled = false
 
     @State private var hasAnnouncedThisVisit = false
 
-    private func minutesString(for date: Date) -> String {
-        let seconds = date.timeIntervalSinceNow
-        let minutes = max(1, Int(ceil(seconds / 60)))
+    private func minutesString(for date: Date, now: Date) -> String {
+        let minutes = Int(ceil(date.timeIntervalSince(now) / 60))
+        if minutes <= 0 || minutes > 60 {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
         return "\(minutes) min"
+    }
+
+    private func ageLabel(for departure: T2CDeparture, now: Date) -> String {
+        guard let receivedAt = departure.receivedAt else { return "Données non actualisées" }
+        let minutes = max(0, Int(now.timeIntervalSince(receivedAt) / 60))
+        if minutes == 0 { return "Dernière donnée il y a moins d’une minute" }
+        if minutes < 60 { return "Dernière donnée il y a \(minutes) min" }
+        return "Dernière donnée à \(receivedAt.formatted(date: .abbreviated, time: .shortened))"
     }
 
     var body: some View {
@@ -149,102 +164,13 @@ private struct StationPassagesView: View {
 
                     Button("Réessayer") {
                         Task {
-                            let announcementDirections = directions.isEmpty
-                                ? await loadDirections()
-                                : directions
-
-                            await refresh(
-                                directionsForAnnouncement: announcementDirections
-                            )
+                            await refresh()
                         }
                     }
                 }
 
-                ForEach(directionSections) { section in
-                    VStack(alignment: .leading, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("DIRECTION").font(.caption2.weight(.semibold)).tracking(1.5).foregroundStyle(.secondary)
-                            Label(section.title, systemImage: "arrow.up.right").font(.title3.weight(.semibold))
-                        }
-
-                        let matching = section.departures
-
-                        if matching.isEmpty {
-                            Text(
-                                loading
-                                ? "Chargement des passages…"
-                                : "Aucun passage annoncé pour cette direction."
-                            )
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(matching.prefix(6)) { departure in
-                                HStack(alignment: .firstTextBaseline) {
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Text(
-                                            departure.isCancelled
-                                            ? "Annulé"
-                                            : departure.isRealtime
-                                            ? "Temps réel"
-                                            : "Horaire théorique"
-                                        )
-                                        .font(.subheadline)
-                                        .foregroundStyle(
-                                            departure.isCancelled
-                                            ? Color.red
-                                            : .secondary
-                                        )
-
-                                        if let info = departure.info,
-                                           !info.isEmpty {
-                                            Text(info)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-
-                                    Spacer()
-
-                                    if let timing = timingComparison(for: departure) {
-                                        VStack(alignment: .trailing, spacing: 4) {
-                                            HStack(spacing: 7) {
-                                                Text(minutesString(for: timing.scheduledAt))
-                                                    .foregroundStyle(.secondary)
-                                                    .strikethrough(true, color: .secondary)
-
-                                                Image(systemName: "arrow.right")
-                                                    .font(.caption.weight(.semibold))
-                                                    .foregroundStyle(.secondary)
-
-                                                Text(minutesString(for: timing.estimatedAt))
-                                                    .foregroundStyle(timing.isDelayed ? Color.orange : Color.green)
-                                            }
-                                            .font(.title3.weight(.semibold))
-                                            .monospacedDigit()
-
-                                            Text(timing.label)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(timing.isDelayed ? Color.orange : Color.green)
-                                        }
-                                    } else {
-                                        Text(minutesString(for: departure.dueAt))
-                                            .font(.title2.weight(.semibold))
-                                            .monospacedDigit()
-                                            .strikethrough(departure.isCancelled)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                        }
-
-                        Divider()
-                            .padding(.top, 8)
-                    }
-                }
-
-                if !loading && directionSections.isEmpty && error == nil {
-                    Text("Aucun passage annoncé à cet arrêt pour le moment.")
-                        .foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    passageList(at: context.date)
                 }
 
 
@@ -257,43 +183,42 @@ private struct StationPassagesView: View {
         .navigationTitle("Ligne \(line.shortName)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                let favorite = favorites.isStationFavorite(station)
+                Button {
+                    favorites.toggle(station: station)
+                } label: {
+                    Image(systemName: favorite ? "star.fill" : "star")
+                }
+                .accessibilityLabel(favorite ? "Retirer des arrêts favoris" : "Ajouter aux arrêts favoris")
+            }
+        }
         .task(id: scenePhase) {
             guard scenePhase == .active else {
                 return
             }
 
-            // IMPORTANT : on conserve ici une copie locale des directions.
-            // Cela évite de demander l'annonce sonore à SwiftUI avant que le
-            // @State `directions` ait réellement provoqué son nouveau rendu.
-            let loadedDirections = await loadDirections()
-
-            await refresh(
-                directionsForAnnouncement: loadedDirections
-            )
-
+            await refresh()
             while !Task.isCancelled {
                 do {
                     try await Task.sleep(for: .seconds(30))
                 } catch {
                     return
                 }
-
-                await refresh(
-                    directionsForAnnouncement: loadedDirections,
-                    allowAnnouncement: false
-                )
+                await refresh(allowAnnouncement: !hasAnnouncedThisVisit)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                refreshGeneration = UUID()
+                refreshing = false
+                loading = false
             }
         }
         .refreshable {
             hasAnnouncedThisVisit = false
-
-            let announcementDirections = directions.isEmpty
-                ? await loadDirections()
-                : directions
-
-            await refresh(
-                directionsForAnnouncement: announcementDirections
-            )
+            await refresh()
         }
         .onDisappear {
             PassengerAnnouncementService.shared.stop()
@@ -302,11 +227,96 @@ private struct StationPassagesView: View {
 
     // MARK: - Sections affichées
 
-    private var directionSections: [PassageSection] {
-        makeDirectionSections(
-            directions: directions,
-            departures: departures
-        )
+    private func passageList(at now: Date) -> some View {
+        let upcoming = departures.filter { ($0.isCancelled ? $0.scheduledAt ?? $0.dueAt : $0.dueAt) > now }
+        let sections = makeDirectionSections(directions: directions, departures: upcoming)
+        return VStack(alignment: .leading, spacing: 24) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 16) {
+                    Label(section.title, systemImage: "arrow.up.right").font(.title3.bold())
+                    if section.departures.isEmpty {
+                        if loading {
+                            Text("Chargement des passages…").foregroundStyle(.secondary)
+                        } else if directions.first(where: { $0.id == section.id }).map({
+                            !$0.platformIDs.isDisjoint(with: failedPlatformIDs)
+                        }) ?? (error != nil) {
+                            Label("Indisponible", systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                        } else {
+                            Text("Aucun passage annoncé pour cette direction.").foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(section.departures.prefix(6)) { departure in
+                            passageRow(departure, at: now)
+                        }
+                    }
+                    Divider()
+                }
+            }
+            if !loading && sections.isEmpty {
+                if error == nil {
+                    Text("Aucun passage annoncé à cet arrêt pour le moment.").foregroundStyle(.secondary)
+                } else {
+                    Label("Indisponible", systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private func passageRow(_ departure: T2CDeparture, at now: Date) -> some View {
+        let live = departure.isRealtime && departure.isFresh(at: now)
+        let stale = departure.isRealtime && !live
+        let color: Color = departure.isCancelled ? .red : stale ? .orange : live ? .green : .primary
+        let time = (departure.scheduledAt ?? departure.dueAt).formatted(date: .omitted, time: .shortened)
+        let status = departure.isCancelled ? "Annulé"
+            : stale ? "Données non actualisées" : live ? "Temps réel" : "Horaire théorique"
+
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5) {
+                    if live {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .symbolEffect(.pulse, isActive: !reduceMotion)
+                            .accessibilityHidden(true)
+                    }
+                    Text(status)
+                }
+                .fontWeight(.semibold)
+                .foregroundStyle(color)
+                if stale {
+                    Text(ageLabel(for: departure, now: now))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let info = departure.info, !info.isEmpty {
+                    Text(info).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+            if live, let timing = timingComparison(for: departure) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 7) {
+                        Text(minutesString(for: timing.scheduledAt, now: now))
+                            .foregroundStyle(.secondary)
+                            .strikethrough()
+                        Image(systemName: "arrow.right").font(.caption.weight(.semibold))
+                        Text(minutesString(for: timing.estimatedAt, now: now))
+                    }
+                    .font(.headline)
+                    Text(timing.label).font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(timing.isDelayed ? Color.orange : Color.green)
+                .monospacedDigit()
+            } else {
+                Text(live ? minutesString(for: departure.dueAt, now: now)
+                    : stale ? departure.dueAt.formatted(date: .omitted, time: .shortened) : time)
+                    .font(.title2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(color)
+                    .strikethrough(departure.isCancelled)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func makeDirectionSections(
@@ -461,9 +471,21 @@ private struct StationPassagesView: View {
                 }
                 .first
 
+            let firstTheoretical = section.departures
+                .filter {
+                    !$0.isRealtime && !$0.isCancelled
+                }
+                .sorted {
+                    $0.dueAt < $1.dueAt
+                }
+                .first
+
+            let selectedDeparture = firstRealtime ?? firstTheoretical
+
             return PassengerAnnouncementItem(
-                directionName: firstRealtime?.destination ?? directionName,
-                nextRealtimeDeparture: firstRealtime?.dueAt
+                directionName: selectedDeparture?.destination ?? directionName,
+                nextDeparture: selectedDeparture?.dueAt,
+                isTheoretical: firstRealtime == nil && firstTheoretical != nil
             )
         }
     }
@@ -503,110 +525,72 @@ private struct StationPassagesView: View {
     // MARK: - Rafraîchissement
 
     @MainActor
-    private func refresh(
-        directionsForAnnouncement announcementDirections: [StationDirection]? = nil,
-        allowAnnouncement: Bool = true
-    ) async {
+    private func refresh(allowAnnouncement: Bool = true) async {
+        guard scenePhase == .active, !refreshing else { return }
+        let generation = UUID()
+        refreshGeneration = generation
+        refreshing = true
         loading = true
         defer {
-            loading = false
-        }
-
-        var results: [T2CTimetableResult] = []
-        var failures = 0
-
-        // Les identifiants de quai du GTFS et ceux de l'API QR peuvent être
-        // momentanément désynchronisés. On interroge donc tous les quais de
-        // l'arrêt ; getTimetable filtre ensuite strictement la ligne demandée.
-        for platform in station.platforms {
-            if Task.isCancelled {
-                return
-            }
-
-            do {
-                let result = try await T2CService.shared.getTimetable(
-                    stopID: platform.id,
-                    line: line,
-                    limit: 20
-                )
-
-                results.append(result)
-            } catch {
-                failures += 1
+            if refreshGeneration == generation {
+                refreshing = false
+                loading = false
             }
         }
 
-        guard !Task.isCancelled else {
-            return
+        let stopIDs = station.platforms.map(\.id)
+        if departures.isEmpty {
+            let cached = await T2CService.shared.cachedDepartures(stopIDs: stopIDs, lineID: line.routeID)
+            guard !Task.isCancelled, refreshGeneration == generation else { return }
+            departures = cached
+        }
+        async let traffic = try? T2CService.shared.getAlerts(for: line.routeID)
+        async let loadedDirections = directions.isEmpty ? loadDirections() : directions
+
+        // Chaque quai remplace sa propre réponse. Les autres restent visibles pendant la mise à jour.
+        let byPlatform = await T2CService.shared.getTimetables(
+            stopIDs: stopIDs, line: line, limit: 20,
+            onPlatform: { stopID, result in
+                guard !Task.isCancelled, refreshGeneration == generation else { return }
+                let arriving = result.realtimeDepartures + result.theoreticalDepartures + result.cancelledDepartures
+                departures = (departures.filter { $0.stopID != stopID } + arriving)
+                    .reduce(into: [String: T2CDeparture]()) { unique, departure in
+                        if unique[departure.id]?.isCancelled != true { unique[departure.id] = departure }
+                    }.values.sorted { $0.dueAt < $1.dueAt }
+                if result.issue == nil { updatedAt = .now }
+            }
+        )
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+        loading = false
+
+        failedPlatformIDs = Set(byPlatform.compactMap { id, result in result.issue == nil ? nil : id })
+        messages = byPlatform.values.flatMap(\.messages)
+            .reduce(into: [String: T2CInfoMessage]()) { $0[$1.id] = $1 }
+            .values.sorted { $0.id < $1.id }
+
+        if let issue = byPlatform.values.compactMap(\.issue).first {
+            error = failedPlatformIDs.count < byPlatform.count ? "Horaires partiels. " + issue.message : issue.message
+        } else {
+            error = nil
         }
 
-        if !results.isEmpty {
-            // On crée d'abord une variable locale complète.
-            // L'annonce utilise CETTE variable et non pas le @State juste modifié.
-            let loadedDepartures = Array(
-                Set(
-                    results.flatMap {
-                        $0.realtimeDepartures
-                        + $0.theoreticalDepartures
-                        + $0.cancelledDepartures
-                    }
-                )
+        let announcementDirections = await loadedDirections
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+        if allowAnnouncement && passengerAnnouncementsEnabled && !hasAnnouncedThisVisit {
+            let now = Date()
+            announcePassengerInformation(
+                directions: announcementDirections,
+                departures: departures.filter { $0.dueAt > now && (!$0.isRealtime || $0.isFresh(at: now)) }
             )
-            .sorted {
-                $0.dueAt < $1.dueAt
-            }
-
-            var uniqueMessages: [String: T2CInfoMessage] = [:]
-
-            for message in results.flatMap(\.messages) {
-                uniqueMessages[message.id] = message
-            }
-
-            let loadedMessages = uniqueMessages.values.sorted {
-                $0.id < $1.id
-            }
-
-            // Mise à jour de l'interface.
-            departures = loadedDepartures
-            messages = loadedMessages
-            updatedAt = .now
-
-            if loadedDepartures.isEmpty {
-                print(
-                    "ClermonTard : aucun passage correspondant à la ligne \(line.shortName) "
-                    + "pour les quais \(station.platforms.map(\.id).joined(separator: ", "))."
-                )
-            }
-
-            // Mise à jour audio avec des snapshots locaux fiables.
-            if allowAnnouncement,
-               passengerAnnouncementsEnabled,
-               !hasAnnouncedThisVisit {
-
-                let directionsSnapshot = announcementDirections ?? directions
-
-                announcePassengerInformation(
-                    directions: directionsSnapshot,
-                    departures: loadedDepartures
-                )
-            }
         }
 
-        if failures > 0 {
-            print("ClermonTard : \(failures) quai(s) sans réponse pour \(station.name), ligne \(line.shortName).")
-        }
-        error = results.isEmpty && failures > 0
-            ? "Les horaires sont indisponibles. Vérifiez votre connexion puis réessayez."
-            : nil
-
-        do {
-            alerts = try await T2CService.shared.getAlerts(
-                for: line.routeID
-            )
+        let loadedAlerts = await traffic
+        guard !Task.isCancelled, refreshGeneration == generation else { return }
+        if let loadedAlerts {
+            alerts = loadedAlerts
             trafficUnavailable = false
-        } catch {
+        } else {
             trafficUnavailable = true
-            // On garde les anciennes alertes si l'API ne répond pas.
         }
     }
 

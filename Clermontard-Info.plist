@@ -19,11 +19,11 @@
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Votre position permet de trouver les arrêts T2C proches et de suivre votre trajet.</string>
+	<string>Votre position sert à afficher les arrêts proches et à vous guider lorsque vous démarrez le suivi d’un trajet.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>ClermonTard utilise votre position pendant un trajet pour vous prévenir avant votre descente et vos changements, même lorsque l’app est en arrière-plan.</string>
+	<string>Si vous démarrez le suivi d’un trajet, Clermontard utilise votre position en arrière-plan, y compris écran verrouillé, pour vous prévenir avant votre descente ou une correspondance.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

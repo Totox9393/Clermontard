@@ -5,11 +5,18 @@ nonisolated struct T2CRealtimeFeed: Sendable {
     let timestamp: Date
     let trips: [String: [Trip]]
 
+    enum Relationship: UInt64, Sendable {
+        case scheduled = 0
+        case cancelled = 3
+        case replaced = 5
+        case deleted = 7
+    }
+
     struct Trip: Sendable {
         let startDate: String?
         let startTime: String?
         let routeID: String?
-        let relationship: UInt64
+        let relationship: Relationship
         let timestamp: Date?
         let stops: [Stop]
     }
@@ -20,6 +27,9 @@ nonisolated struct T2CRealtimeFeed: Sendable {
         let relationship: UInt64
         let arrival: Event?
         let departure: Event?
+
+        var skipped: Bool { relationship == 1 }
+        var hasSchedule: Bool { relationship == 0 }
     }
 
     struct Event: Sendable {
@@ -48,8 +58,7 @@ nonisolated struct T2CRealtimeFeed: Sendable {
         for entity in try fields.messages(2) where entity.number(2) != 1 {
             guard let update = try entity.message(3), let descriptor = try update.message(1),
                   let id = descriptor.string(1), !id.isEmpty else { continue }
-            let relationship = descriptor.number(4) ?? 0
-            guard relationship == 0 || relationship == 3 || relationship == 7 else { continue }
+            guard let relationship = Relationship(rawValue: descriptor.number(4) ?? 0) else { continue }
             let updateTime = update.number(4).map { Date(timeIntervalSince1970: TimeInterval($0)) }
             guard updateTime.map({ Self.isFresh($0, at: now) }) ?? true else { continue }
             let stops = try update.messages(2).map { stop in

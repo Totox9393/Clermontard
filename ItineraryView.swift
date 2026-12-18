@@ -17,6 +17,7 @@ struct ItineraryView: View {
     @State private var groqRecommendedJourneyID: String?
     @State private var error: String?
     @StateObject private var locationProvider = JourneyLocationProvider()
+    @ObservedObject private var trackingSession = JourneyTrackingSession.shared
     @Environment(\.scenePhase) private var scenePhase
 
     private var availableJourneys: [T2CJourney] {
@@ -41,6 +42,15 @@ struct ItineraryView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 26) {
+                    if let tracker = trackingSession.activeTracker {
+                        NavigationLink {
+                            JourneyTrackingView(tracker: tracker)
+                        } label: {
+                            ActiveJourneyBanner(tracker: tracker)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     VStack(spacing: 0) {
                         stopButton(role: .origin, station: origin)
                         HStack(spacing: 14) {
@@ -117,7 +127,7 @@ struct ItineraryView: View {
                                 }
                                 .buttonStyle(.bordered)
                             }
-                            Text("Les départs marqués « Temps réel » viennent de T2C. Les temps entre les arrêts restent estimés.")
+                            Text("Les arrivées projetées tiennent compte de l’écart au départ. Elles peuvent évoluer en cours de trajet.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -184,7 +194,7 @@ struct ItineraryView: View {
         guard stations.isEmpty else { return }
         loadingStations = true
         defer { loadingStations = false }
-        do { stations = try await T2CService.shared.getStations() }
+        do { stations = try await T2CService.shared.networkCatalog().stations }
         catch { self.error = "Impossible de charger les arrêts T2C." }
     }
 
@@ -210,7 +220,13 @@ struct ItineraryView: View {
                 requestedDeparture: max(departureDate, .now)
             )
             if journeys.isEmpty { error = "Aucun parcours simple trouvé entre ces deux arrêts." }
-        } catch { self.error = "Le calcul de l’itinéraire a échoué. Réessayez dans un instant." }
+        } catch let issue as T2CTimetableIssue {
+            self.error = "Itinéraire indisponible. " + issue.message
+        } catch T2CServiceError.noScheduledService {
+            self.error = "Aucun calendrier T2C disponible autour de la date choisie."
+        } catch {
+            self.error = "Le calcul de l’itinéraire a échoué. Réessayez dans un instant."
+        }
     }
 
     @MainActor private func refreshDisplayedJourneys() async {
@@ -232,8 +248,11 @@ struct ItineraryView: View {
             )
             visibleJourneyCount = min(max(visibleJourneyCount, 3), max(refreshed.count, 3))
             error = refreshed.isEmpty ? "Aucun autre départ disponible pour le moment." : nil
+        } catch let issue as T2CTimetableIssue {
+            error = "Actualisation indisponible. " + issue.message
+            journeys.removeAll { $0.usesRealtime || $0.departureAt < .now }
         } catch {
-            journeys.removeAll { $0.departureAt < Date() }
+            journeys.removeAll { $0.usesRealtime || $0.departureAt < .now }
         }
     }
 
@@ -331,7 +350,52 @@ private struct StationPickerSheet: View {
     }
 }
 
-private struct JourneyCard: View {
+private struct ActiveJourneyBanner: View {
+    @ObservedObject var tracker: JourneyTracker
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if let leg = tracker.currentLeg {
+                LineBadgeView(line: leg.line, size: 46)
+            } else {
+                Image(systemName: "location.fill")
+                    .font(.title2)
+                    .frame(width: 46, height: 46)
+                    .foregroundStyle(.white)
+                    .background(Color(hex: "C60024"), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Suivi en cours", systemImage: "pin.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(Color(hex: "C60024"))
+                Text(tracker.statusTitle)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                Text(tracker.statusDetail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 6)
+            Image(systemName: "chevron.right")
+                .font(.subheadline.bold())
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: "C60024").opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color(hex: "C60024").opacity(0.22), lineWidth: 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityLabel("Reprendre le suivi en cours. \(tracker.statusTitle). \(tracker.statusDetail)")
+    }
+}
+
+struct JourneyCard: View {
     let journey: T2CJourney
     let recommended: Bool
 
@@ -402,9 +466,35 @@ private struct JourneyCard: View {
                             Text(leg.arrivalAt.formatted(date: .omitted, time: .shortened)).font(.subheadline.bold()).monospacedDigit()
                             Text("Descendre à \(leg.destination.name)").font(.subheadline)
                         }
-                        Text(leg.isRealtime ? "Temps réel au départ" : "Horaire théorique estimé")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(leg.isRealtime ? .green : .secondary)
+                        if leg.isRealtime {
+                            TimelineView(.periodic(from: .now, by: 5)) { context in
+                                let fresh = leg.hasFreshPrediction(at: context.date)
+                                Text(fresh ? "Temps réel au départ" : "Données non actualisées")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(fresh ? .green : .orange)
+                            }
+                        } else {
+                            Text("Départ théorique")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        switch leg.arrivalSource {
+                        case .scheduled:
+                            Text("Arrivée prévue au GTFS").font(.caption).foregroundStyle(.secondary)
+                        case .realtime:
+                            TimelineView(.periodic(from: .now, by: 5)) { context in
+                                let fresh = leg.arrivalRealtimeAt.map {
+                                    T2CRealtimeFeed.isFresh($0, at: context.date)
+                                } ?? false
+                                Text(fresh ? "Arrivée prévue en temps réel" : "Prévision d’arrivée non actualisée")
+                                    .font(.caption)
+                                    .foregroundStyle(fresh ? .green : .orange)
+                            }
+                        case .projected:
+                            Text("Arrivée projetée depuis le départ").font(.caption).foregroundStyle(.secondary)
+                        case .estimated:
+                            Text("Durée du trajet estimée").font(.caption).foregroundStyle(.orange)
+                        }
                     }
                 }
             }

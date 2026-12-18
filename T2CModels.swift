@@ -8,7 +8,7 @@ import CoreLocation
 
 // MARK: - Recherche d'arrêts
 
-enum StationSearch {
+nonisolated enum StationSearch {
     private static let tokenAliases: [String: [String]] = [
         "pl": ["place"],
         "av": ["avenue"],
@@ -42,7 +42,7 @@ enum StationSearch {
         let stationTokens = searchableTokens(stationName)
         return searchedTokens.allSatisfy { searched in
             stationTokens.contains { candidate in
-                candidate == searched || (searched.count >= 4 && candidate.hasPrefix(searched))
+                candidate == searched || (searched.count >= 3 && candidate.hasPrefix(searched))
             }
         }
     }
@@ -80,7 +80,7 @@ enum StationSearch {
 
 // MARK: - Ligne
 
-struct T2CLine: Identifiable, Hashable, Sendable {
+nonisolated struct T2CLine: Identifiable, Hashable, Codable, Sendable {
 
     let routeID: String
     let shortName: String
@@ -110,7 +110,7 @@ struct T2CDirection: Identifiable, Hashable, Sendable {
 
 // MARK: - Arrêt
 
-struct T2CStop: Identifiable, Hashable, Sendable {
+nonisolated struct T2CStop: Identifiable, Hashable, Sendable {
 
     let stopID: String
     let name: String
@@ -124,7 +124,9 @@ struct T2CStop: Identifiable, Hashable, Sendable {
 
 // MARK: - Passage
 
-struct T2CDeparture: Identifiable, Hashable, Sendable {
+nonisolated struct T2CDeparture: Identifiable, Hashable, Codable, Sendable {
+
+    static let realtimeLifetime: TimeInterval = 90
 
     let routeID: String?
     let routeName: String?
@@ -140,12 +142,22 @@ struct T2CDeparture: Identifiable, Hashable, Sendable {
     let theoretical: Bool?
 
     let info: String?
+    var receivedAt: Date? = nil
+    var tripID: String? = nil
+    var isCached: Bool? = nil
+
+    func isFresh(at date: Date) -> Bool {
+        guard isCached != true, let receivedAt else { return false }
+        let age = date.timeIntervalSince(receivedAt)
+        return age >= 0 && age < Self.realtimeLifetime
+    }
 
     var id: String {
         [
             routeID ?? "",
             stopID,
             destination ?? "",
+            tripID ?? "",
             String(dueAt.timeIntervalSince1970)
         ].joined(separator: "|")
     }
@@ -156,10 +168,7 @@ struct T2CDeparture: Identifiable, Hashable, Sendable {
             .lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return value == "cancelled"
-            || value == "canceled"
-            || value == "annule"
-            || value == "annulé"
+        return ["cancelled", "canceled", "annule", "annulé", "supprime", "supprimé"].contains(value ?? "")
     }
 
     var isRealtime: Bool {
@@ -175,7 +184,7 @@ struct T2CDeparture: Identifiable, Hashable, Sendable {
 
 // MARK: - Message arrêt
 
-struct T2CInfoMessage: Identifiable, Hashable, Sendable {
+nonisolated struct T2CInfoMessage: Identifiable, Hashable, Codable, Sendable {
 
     let messageID: String
     let title: String
@@ -196,13 +205,28 @@ struct T2CInfoMessage: Identifiable, Hashable, Sendable {
 
 // MARK: - Résultat horaires
 
-struct T2CTimetableResult: Sendable {
+nonisolated enum T2CTimetableIssue: String, Error, Codable, Sendable {
+    case offline
+    case serverUnavailable
+    case invalidData
+
+    var message: String {
+        switch self {
+        case .offline: "Connexion indisponible."
+        case .serverUnavailable: "Le service horaires T2C est temporairement indisponible."
+        case .invalidData: "Les horaires reçus de T2C sont illisibles."
+        }
+    }
+}
+
+nonisolated struct T2CTimetableResult: Codable, Sendable {
 
     let realtimeDepartures: [T2CDeparture]
     let theoreticalDepartures: [T2CDeparture]
     let cancelledDepartures: [T2CDeparture]
 
     let messages: [T2CInfoMessage]
+    var issue: T2CTimetableIssue? = nil
 }
 
 // MARK: - Perturbation
@@ -426,14 +450,14 @@ private extension KeyedDecodingContainer {
 }
 
 // A station groups nearby platforms, while retaining their individual timetable codes.
-struct NearbyStation: Identifiable, Hashable, Sendable {
+nonisolated struct NearbyStation: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
     var platforms: [StationPlatform]
     var lines: [T2CLine]
 }
 
-struct StationPlatform: Identifiable, Hashable, Sendable {
+nonisolated struct StationPlatform: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let latitude: Double?
     let longitude: Double?
@@ -464,7 +488,14 @@ struct T2CWalkingSegment: Hashable, Sendable {
     let duration: TimeInterval
 }
 
-struct T2CJourneyLeg: Identifiable, Hashable, Sendable {
+nonisolated enum T2CArrivalSource: Hashable, Sendable {
+    case scheduled
+    case realtime
+    case projected
+    case estimated
+}
+
+nonisolated struct T2CJourneyLeg: Identifiable, Hashable, Sendable {
     let id: String
     let line: T2CLine
     let origin: NearbyStation
@@ -477,4 +508,13 @@ struct T2CJourneyLeg: Identifiable, Hashable, Sendable {
     let isRealtime: Bool
     let transferBuffer: TimeInterval?
     let walkBefore: T2CWalkingSegment?
+    var realtimeReceivedAt: Date? = nil
+    let arrivalSource: T2CArrivalSource
+    let arrivalRealtimeAt: Date?
+
+    func hasFreshPrediction(at date: Date) -> Bool {
+        guard isRealtime, let realtimeReceivedAt else { return false }
+        let age = date.timeIntervalSince(realtimeReceivedAt)
+        return age >= 0 && age < T2CDeparture.realtimeLifetime
+    }
 }

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var entered = false
+    @AppStorage("clermontard.hasEntered") private var entered = false
     @State private var logoVisible = false
     @State private var titleVisible = false
     @State private var continueVisible = false
@@ -19,15 +19,11 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 32)
                     VStack(spacing: 30) {
-                        Image("Logo_T2C")
-                            .resizable().scaledToFit()
-                            .frame(width: 144, height: 120)
+                        BrandHeader(large: true)
                             .opacity(logoVisible ? 1 : 0)
                             .scaleEffect(logoVisible || reduceMotion ? 1 : 0.82)
                             .offset(y: logoVisible || reduceMotion ? 0 : 14)
-                            .accessibilityLabel("T2C")
                         VStack(spacing: 12) {
-                            BrandTitle(large: true)
                             Text("Déplacez vous dans l'agglomération Clermontoise et découvrez les meilleures options de transport en commun.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
@@ -68,10 +64,10 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 28)
                 .frame(maxWidth: 480)
+                .task { await preloadNetwork() }
                 .task {
-                    async let animation: Void = playIntroduction()
-                    async let loading: Void = preloadNetwork()
-                    _ = await (animation, loading)
+                    await playIntroduction()
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: reduceMotion ? 0 : 0.4)) {
                         continueVisible = true
                     }
@@ -99,10 +95,8 @@ struct ContentView: View {
         do {
             loadingProgress = 0.18
             loadingLabel = "Chargement des arrêts…"
-            _ = try await T2CService.shared.getStations()
-            loadingProgress = 0.82
-            loadingLabel = "Classement des lignes…"
-            _ = try await T2CService.shared.getLines()
+            _ = try await T2CService.shared.networkCatalog()
+            guard !Task.isCancelled else { return }
             loadingProgress = 1
             loadingLabel = "Réseau prêt"
         } catch {
@@ -114,16 +108,21 @@ struct ContentView: View {
 }
 
 struct MainTabsView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         TabView {
             HomeView()
                 .tabItem { Label("Accueil", systemImage: "house.fill") }
             ItineraryView()
                 .tabItem { Label("Itinéraire", systemImage: "arrow.triangle.turn.up.right.diamond.fill") }
-            TimetablesView()
-                .tabItem { Label("Horaires", systemImage: "clock.fill") }
             ThermometerView()
                 .tabItem { Label("Lignes", systemImage: "point.3.connected.trianglepath.dotted") }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                Task { await T2CService.shared.flushPendingTimetableWrites() }
+            }
         }
     }
 }
@@ -149,16 +148,16 @@ struct BrandTitle: View {
 }
 
 struct BrandHeader: View {
+    @Environment(\.colorScheme) private var colorScheme
     var large = false
+
     var body: some View {
-        VStack(spacing: 16) {
-            Image("Logo_T2C")
-                .resizable().scaledToFit()
-                .frame(width: large ? 132 : 78, height: large ? 112 : 65)
-                .scaleEffect(large ? 1 : 1.32)
-                .accessibilityLabel("T2C")
-            BrandTitle(large: large)
-        }.frame(maxWidth: .infinity)
+        Image(colorScheme == .dark ? "title_dark" : "title_light")
+            .resizable()
+            .scaledToFit()
+            .frame(maxWidth: large ? 320 : 240)
+            .accessibilityLabel("ClermonTard")
+            .frame(maxWidth: .infinity)
     }
 }
 

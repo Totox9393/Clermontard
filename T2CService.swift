@@ -32,7 +32,84 @@ actor T2CService {
     // MARK: - Cache GTFS
 
     private var gtfsIndex: GTFSIndex?
+    private var gtfsRefreshTask: Task<GTFSIndex, Error>?
+    private var gtfsReadTask: Task<Void, Never>?
+    private var gtfsReadDate: Date?
+    private var gtfsIndexDate: Date?
+    private var nextGTFSCheck = Date.distantPast
     private var gtfsResourceURL: URL?
+    private var shapesGeneration = 0
+    private var cachedGTFSValidators: GTFSValidators?
+    private var timetableSnapshots: [String: TimetableSnapshot]?
+    private var journeyFeed: T2CRealtimeFeed?
+    private var journeyFeedCheckedAt = Date.distantPast
+    private var journeyFeedRequest: Task<T2CRealtimeFeed?, Never>?
+    private var journeyCancellations: Set<JourneyRunKey>?
+
+
+    private var storageDirectory: URL {
+        URL.applicationSupportDirectory.appending(path: "TransitData", directoryHint: .isDirectory)
+    }
+
+    private var storedArchive: URL { storageDirectory.appending(path: "network.zip") }
+    private var storedCatalog: URL { storageDirectory.appending(path: "network-catalog.json") }
+
+    func networkCatalog() async throws -> (lines: [T2CLine], stations: [NearbyStation]) {
+        if let gtfsIndex { return (gtfsIndex.lines, gtfsIndex.stations) }
+        if let catalog = readCatalog() {
+            cachedGTFSValidators = catalog.validators
+            return (catalog.lines, catalog.stations)
+        }
+        let index = try await getGTFSIndex()
+        return (index.lines, index.stations)
+    }
+
+    func sourceDates() -> (gtfs: Date?, realtime: Date?) {
+        let header = (cachedGTFSValidators ?? readCatalog()?.validators)?.lastModified
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return (header.flatMap { formatter.date(from: $0) }, journeyFeed?.timestamp)
+    }
+
+    private func readCatalog() -> GTFSCatalog? {
+        guard let date = archiveModificationDate(),
+              let data = try? Data(contentsOf: storedCatalog),
+              let catalog = try? JSONDecoder().decode(GTFSCatalog.self, from: data),
+              catalog.archiveDate == date, !catalog.stations.isEmpty, !catalog.lines.isEmpty else { return nil }
+        return catalog
+    }
+
+    private func archiveModificationDate() -> Date? {
+        try? storedArchive.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+    }
+
+    private func saveCatalog(_ index: GTFSIndex) {
+        guard let date = archiveModificationDate() else { return }
+        let catalog = GTFSCatalog(
+            archiveDate: date, lines: index.lines, stations: index.stations, validators: cachedGTFSValidators
+        )
+        do {
+            try JSONEncoder().encode(catalog).write(to: storedCatalog, options: .atomic)
+        } catch {
+            print("Clermontard : catalogue hors ligne non enregistré.")
+        }
+    }
+
+    private func prepareStorageDirectory() throws {
+        var directory = storageDirectory
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? directory.setResourceValues(values)
+    }
+    private var alertResponses: [String: (loadedAt: Date, alerts: [T2CAlert])] = [:]
+    private var alertRequests: [String: Task<[T2CAlert], Error>] = [:]
+    private var timetableRequests: [URL: Task<RawTimetablePayload, Error>] = [:]
+    private var timetableResponses: [URL: RawTimetablePayload] = [:]
+    private var timetableWriteTask: Task<Void, Never>?
+
     private var lineShapeCache: [String: [T2CLineShape]] = [:]
     private var journeyDepartureCache: [String: JourneyDepartureCache] = [:]
 
@@ -49,32 +126,43 @@ actor T2CService {
         try await getGTFSIndex().stations
     }
 
+    func refreshedCatalog() async throws -> (lines: [T2CLine], stations: [NearbyStation]) {
+        let local = try await getGTFSIndex()
+        let current = if let gtfsRefreshTask { (try? await gtfsRefreshTask.value) ?? local } else { local }
+        return (current.lines, current.stations)
+    }
+
     /// Charge les tracés seulement à l'ouverture du plan. Le travail ZIP/CSV
     /// reste sur l'acteur du service et ne bloque donc pas l'interface.
     func getLineShapes(for routeID: String) async throws -> [T2CLineShape] {
+        _ = try await getGTFSIndex()
         if let cached = lineShapeCache[routeID] { return cached }
-
-        let resourceURL: URL
-        if let gtfsResourceURL {
-            resourceURL = gtfsResourceURL
+        let generation = shapesGeneration
+        let archiveURL: URL
+        if FileManager.default.fileExists(atPath: storedArchive.path) {
+            archiveURL = storedArchive
         } else {
-            resourceURL = try findGTFSURL(in: try await getDatasetMetadata())
-            gtfsResourceURL = resourceURL
-        }
-
-        let (temporaryURL, response) = try await URLSession.shared.download(from: resourceURL)
-        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
-            throw T2CServiceError.invalidResponse
+            let resourceURL: URL
+            if let gtfsResourceURL {
+                resourceURL = gtfsResourceURL
+            } else {
+                resourceURL = try findGTFSURL(in: try await getDatasetMetadata())
+            }
+            let (temporaryURL, response) = try await URLSession.shared.download(from: resourceURL)
+            guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+                throw T2CServiceError.invalidResponse
+            }
+            archiveURL = temporaryURL
         }
         try Task.checkCancellation()
-
         let shapes = try await Task.detached(priority: .userInitiated) { [self] in
-            let archive = try Archive(url: temporaryURL, accessMode: .read)
+            let archive = try Archive(url: archiveURL, accessMode: .read)
             let tripsText = try extractText("trips.txt", from: archive)
             let shapesText = try extractText("shapes.txt", from: archive)
-            try Task.checkCancellation()
             return buildLineShapes(routeID: routeID, tripsText: tripsText, shapesText: shapesText)
         }.value
+        try Task.checkCancellation()
+        guard generation == shapesGeneration else { return shapes }
         if lineShapeCache.count >= 4 {
             lineShapeCache.removeAll(keepingCapacity: true)
         }
@@ -89,7 +177,8 @@ actor T2CService {
         to destination: NearbyStation,
         departureDate: Date = .now,
         limit: Int = 15,
-        allowWalking: Bool = false
+        allowWalking: Bool = false,
+        preferDirect: Bool = false
     ) async throws -> [T2CJourney] {
         guard origin.id != destination.id else { return [] }
         let gtfs = try await getGTFSIndex()
@@ -101,6 +190,7 @@ actor T2CService {
         )
 
         var journeys: [T2CJourney] = []
+        var timetableIssue: T2CTimetableIssue?
         let requestedDeparture = max(departureDate, .now)
         if allowWalking,
            let metres = walkingDistance(from: origin, to: destination),
@@ -119,17 +209,51 @@ actor T2CService {
                 directWalk: walk
             ))
         }
-        for candidate in candidates.prefix(16) {
-            var nextDeparture = requestedDeparture
-            for _ in 0..<5 {
-                guard let journey = await dateJourney(
-                    candidate,
-                    departureDate: nextDeparture
-                ) else { break }
-                journeys.append(journey)
-                nextDeparture = journey.departureAt.addingTimeInterval(60)
-            }
+        let requestedDays = buildActiveServiceDates(
+            calendarText: gtfs.calendarText, calendarDatesText: gtfs.calendarDatesText,
+            around: requestedDeparture
+        ).mapValues { $0.compactMap(serviceDayStart) }
+        let stationsByPlatform = gtfs.stations.reduce(into: [String: NearbyStation]()) { stations, station in
+            for platform in station.platforms { stations[platform.id] = station }
         }
+        let window = requestedDeparture...requestedDeparture.addingTimeInterval(6 * 3600)
+        async let upstream = window.lowerBound.timeIntervalSinceNow <= 6 * 3600 && !candidates.isEmpty
+            ? loadJourneyFeed() : nil
+        var routeUpdates: [JourneyRunKey: JourneyTripUpdate]?
+        var foundDirect = false
+        for candidate in candidates {
+            try Task.checkCancellation()
+            if preferDirect && foundDirect && candidate.count > 1 { break }
+            var options: [[JourneyRide]] = []
+            for leg in candidate {
+                let snapshot = try await journeyDepartures(for: leg, window: window)
+                timetableIssue = timetableIssue ?? snapshot.issue
+                if routeUpdates == nil {
+                    routeUpdates = validatedJourneyUpdates(await upstream, index: gtfs, serviceDays: requestedDays)
+                }
+                options.append(journeyRides(
+                    for: leg, in: gtfs, serviceDays: requestedDays, window: window,
+                    stationsByPlatform: stationsByPlatform, snapshot: snapshot, routeUpdates: routeUpdates ?? [:]
+                ))
+                if options.last?.isEmpty == true { break }
+            }
+            guard options.count == candidate.count, let firstRides = options.first else { continue }
+
+            let earliestStart = max(requestedDeparture, .now)
+            let following = options.dropFirst()
+            let nextJourneys = Array(firstRides.lazy.compactMap { first in
+                self.connectJourney(first: first, following: following, after: earliestStart)
+            }.prefix(5))
+            if candidate.count == 1 && !nextJourneys.isEmpty {
+                foundDirect = true
+            }
+            journeys.append(contentsOf: nextJourneys)
+        }
+
+        if journeys.isEmpty, requestedDays.isEmpty {
+            throw T2CServiceError.noScheduledService
+        }
+        if journeys.isEmpty, let timetableIssue { throw timetableIssue }
 
         var unique: [String: T2CJourney] = [:]
         for journey in journeys {
@@ -173,23 +297,20 @@ actor T2CService {
         )
         let linesByID = Dictionary(uniqueKeysWithValues: index.lines.map { ($0.routeID, $0) })
 
-        var patterns: [JourneyPattern] = []
-        for line in index.lines {
-            for direction in index.directionsByRoute[line.routeID] ?? [] {
-                let key = makeDirectionKey(
-                    routeID: line.routeID,
-                    directionID: direction.directionID,
-                    directionName: direction.name
-                )
-                var stationIDs: [String] = []
-                for stop in index.stopsByDirection[key] ?? [] {
-                    guard let stationID = stationIDByStop[stop.stopID], stationID != stationIDs.last else { continue }
-                    stationIDs.append(stationID)
-                }
-                if stationIDs.count > 1 {
-                    patterns.append(JourneyPattern(lineID: line.routeID, direction: direction.name, stationIDs: stationIDs))
-                }
+        var uniquePatterns = Set<JourneyPattern>()
+        for trip in index.journeyTrips.values {
+            var stationIDs: [String] = []
+            for stop in trip.stops {
+                guard let stationID = stationIDByStop[stop.stopID], stationID != stationIDs.last else { continue }
+                stationIDs.append(stationID)
             }
+            if stationIDs.count > 1 {
+                uniquePatterns.insert(JourneyPattern(lineID: trip.info.routeID, stationIDs: stationIDs))
+            }
+        }
+        let patterns = uniquePatterns.sorted {
+            if $0.lineID != $1.lineID { return $0.lineID < $1.lineID }
+            return $0.stationIDs.lexicographicallyPrecedes($1.stationIDs)
         }
 
         var patternsByStation: [String: [JourneyPattern]] = [:]
@@ -233,41 +354,33 @@ actor T2CService {
             }
 
             for option in boardingOptions {
-              for pattern in patternsByStation[option.stationID] ?? [] where pattern.lineID != previousLineID {
-                guard let start = pattern.stationIDs.firstIndex(of: option.stationID),
-                      start < pattern.stationIDs.count - 1,
-                      let line = linesByID[pattern.lineID],
-                      let fromStation = stationsByID[option.stationID] else { continue }
-
-                for end in (start + 1)..<pattern.stationIDs.count {
-                    let nextID = pattern.stationIDs[end]
-                    guard let toStation = stationsByID[nextID] else { continue }
-                    let leg = JourneyCandidateLeg(
-                        line: line,
-                        origin: fromStation,
-                        destination: toStation,
-                        stations: pattern.stationIDs[start...end].compactMap { stationsByID[$0] },
-                        direction: pattern.direction,
-                        stopCount: end - start,
-                        walkBefore: option.walk
-                    )
-                    let next = State(
-                        stationID: nextID,
-                        legs: state.legs + [leg],
-                        stopTotal: state.stopTotal + end - start
-                    )
-                    if nextID == destination.id {
-                        results.append(next)
-                        continue
-                    }
-                    let key = nextID + "|" + line.routeID
-                    let depth = next.legs.count
-                    if depth <= (bestDepth[key] ?? Int.max) {
-                        bestDepth[key] = depth
-                        queue.append(next)
+                guard let fromStation = stationsByID[option.stationID] else { continue }
+                for pattern in patternsByStation[option.stationID] ?? [] where pattern.lineID != previousLineID {
+                    guard let line = linesByID[pattern.lineID],
+                          let start = pattern.stationIDs.firstIndex(of: option.stationID) else { continue }
+                    for end in (start + 1)..<pattern.stationIDs.count {
+                        let nextID = pattern.stationIDs[end]
+                        guard nextID != option.stationID, let toStation = stationsByID[nextID] else { continue }
+                        let leg = JourneyCandidateLeg(
+                            line: line, origin: fromStation, destination: toStation, walkBefore: option.walk
+                        )
+                        let next = State(
+                            stationID: nextID,
+                            legs: state.legs + [leg],
+                            stopTotal: state.stopTotal + end - start
+                        )
+                        if nextID == destination.id {
+                            results.append(next)
+                            continue
+                        }
+                        let key = nextID + "|" + line.routeID
+                        let depth = next.legs.count
+                        if depth <= (bestDepth[key] ?? Int.max) {
+                            bestDepth[key] = depth
+                            queue.append(next)
+                        }
                     }
                 }
-              }
             }
         }
 
@@ -276,62 +389,348 @@ actor T2CService {
             let key = result.legs.map { $0.line.routeID + ":" + $0.origin.id + ">" + $0.destination.id }.joined(separator: "|")
             if unique[key] == nil { unique[key] = result }
         }
-        return unique.values.sorted {
-            if $0.legs.count != $1.legs.count { return $0.legs.count < $1.legs.count }
-            return $0.stopTotal < $1.stopTotal
-        }.prefix(8).map(\.legs)
+        return unique.sorted {
+            if $0.value.legs.count != $1.value.legs.count { return $0.value.legs.count < $1.value.legs.count }
+            if $0.value.stopTotal != $1.value.stopTotal { return $0.value.stopTotal < $1.value.stopTotal }
+            return $0.key < $1.key
+        }.prefix(8).map(\.value.legs)
     }
 
-    private func dateJourney(
-        _ candidate: [JourneyCandidateLeg],
-        departureDate: Date
-    ) async -> T2CJourney? {
-        var readyAt = departureDate
-        var datedLegs: [T2CJourneyLeg] = []
-
-        for (index, leg) in candidate.enumerated() {
-            if let walk = leg.walkBefore { readyAt = readyAt.addingTimeInterval(walk.duration) }
-            if index > 0 { readyAt = readyAt.addingTimeInterval(180) }
-            let allDepartures = await journeyDepartures(for: leg)
-                .filter { $0.dueAt >= readyAt.addingTimeInterval(-30) && !$0.isCancelled }
-            let matchingDirection = allDepartures.filter { departure in
-                guard let destination = departure.destination, !destination.isEmpty else { return false }
-                let left = normalize(destination)
-                let right = normalize(leg.direction)
-                return left.contains(right) || right.contains(left)
+    private func journeyRides(
+        for leg: JourneyCandidateLeg,
+        in index: GTFSIndex,
+        serviceDays: [String: [Date]],
+        window: ClosedRange<Date>,
+        stationsByPlatform: [String: NearbyStation],
+        snapshot: JourneyDepartureCache,
+        routeUpdates: [JourneyRunKey: JourneyTripUpdate]
+    ) -> [JourneyRide] {
+        let destinations = Dictionary(uniqueKeysWithValues: leg.destination.platforms.map { ($0.id, $0) })
+        let now = Date()
+        var rides: [JourneyRide] = []
+        for platform in leg.origin.platforms {
+            let key = platform.id + "|" + leg.line.routeID
+            let occurrences = (index.boardings[key] ?? []).flatMap { boarding -> [JourneyOccurrence] in
+                guard let trip = index.journeyTrips[boarding.tripID] else { return [] }
+                return (serviceDays[trip.info.serviceID] ?? []).compactMap { day in
+                    let date = day.addingTimeInterval(boarding.departure)
+                    // Retain nearby scheduled times so a delayed service can enter the search window.
+                    guard date >= window.lowerBound.addingTimeInterval(-2 * 3600),
+                          date <= window.upperBound.addingTimeInterval(2 * 3600) else { return nil }
+                    return JourneyOccurrence(boarding: boarding, serviceStart: day, departureAt: date)
+                }
             }
-            guard let selectedDeparture = (matchingDirection.isEmpty ? allDepartures : matchingDirection)
-                .min(by: { $0.dueAt < $1.dueAt }) else { return nil }
+            var cancelled = Set<JourneyOccurrence>()
+            var predictions: [JourneyOccurrence: T2CDeparture] = [:]
+            for update in snapshot.departures where update.stopID == platform.id {
+                let matches = matchingOccurrences(for: update, in: occurrences, trips: index.journeyTrips)
+                if update.isCancelled {
+                    cancelled.formUnion(matches)
+                } else if update.isRealtime, update.isFresh(at: now), matches.count == 1, let match = matches.first {
+                    if predictions[match].map({ $0.dueAt != update.dueAt }) == true {
+                        // Conflicting predictions cannot reliably identify this departure.
+                        cancelled.insert(match)
+                    } else {
+                        predictions[match] = update
+                    }
+                }
+            }
+            for occurrence in occurrences where !cancelled.contains(occurrence) {
+                guard let trip = index.journeyTrips[occurrence.boarding.tripID] else { continue }
+                let update = routeUpdates[JourneyRunKey(
+                    tripID: occurrence.boarding.tripID, serviceStart: occurrence.serviceStart
+                )]
+                guard update?.unavailable != true,
+                      update?.skippedStops.contains(occurrence.boarding.stopIndex) != true else { continue }
+                let prediction = predictions[occurrence]
+                let upstreamDeparture = update?.departures[occurrence.boarding.stopIndex]
+                let departure = upstreamDeparture ?? prediction?.dueAt ?? occurrence.departureAt
+                let realtimeReceivedAt = upstreamDeparture == nil ? prediction?.receivedAt : update?.timestamp
+                guard window.contains(departure) else { continue }
+                var visitedDestinations = Set<String>()
+                for stopIndex in trip.stops.indices.dropFirst(occurrence.boarding.stopIndex + 1) {
+                    let stop = trip.stops[stopIndex]
+                    guard stop.canAlight, let alighting = destinations[stop.stopID],
+                          update?.skippedStops.contains(stopIndex) != true,
+                          visitedDestinations.insert(stop.stopID).inserted else { continue }
+                    let stops = (occurrence.boarding.stopIndex...stopIndex).filter {
+                        update?.skippedStops.contains($0) != true
+                    }
+                    let stations = stops.reduce(into: [NearbyStation]()) { result, offset in
+                        if let station = stationsByPlatform[trip.stops[offset].stopID], result.last?.id != station.id {
+                            result.append(station)
+                        }
+                    }
+                    guard stations.first?.id == leg.origin.id, stations.last?.id == leg.destination.id else { continue }
+                    let stopCount = stops.count - 1
+                    let scheduledDuration = stop.arrival.map { $0 - occurrence.boarding.departure }
+                    let duration: TimeInterval
+                    let arrivalSource: T2CArrivalSource
+                    if let arrival = update?.arrivals[stopIndex], arrival > departure {
+                        duration = arrival.timeIntervalSince(departure)
+                        arrivalSource = .realtime
+                    } else if let scheduledDuration, scheduledDuration > 0 {
+                        duration = scheduledDuration
+                        arrivalSource = realtimeReceivedAt == nil ? .scheduled : .projected
+                    } else {
+                        duration = Double(stopCount) * (leg.line.isTram ? 105 : 135)
+                        arrivalSource = .estimated
+                    }
+                    rides.append(JourneyRide(
+                        candidate: leg, tripID: occurrence.boarding.tripID,
+                        boarding: platform, alighting: alighting, stations: stations,
+                        direction: trip.info.headsign, stopCount: stopCount, departureAt: departure,
+                        arrivalAt: departure.addingTimeInterval(duration), arrivalSource: arrivalSource,
+                        realtimeReceivedAt: realtimeReceivedAt,
+                        arrivalRealtimeAt: arrivalSource == .realtime ? update?.timestamp : nil
+                    ))
+                }
+            }
+        }
+        return rides.sorted {
+            if $0.departureAt != $1.departureAt { return $0.departureAt < $1.departureAt }
+            return $0.arrivalAt < $1.arrivalAt
+        }
+    }
 
-            let departAt = selectedDeparture.dueAt
-            let secondsPerStop: TimeInterval = leg.line.isTram ? 105 : 135
-            let arriveAt = departAt.addingTimeInterval(Double(max(leg.stopCount, 1)) * secondsPerStop)
-            let buffer = index == 0 ? nil : departAt.timeIntervalSince(datedLegs[index - 1].arrivalAt)
-            datedLegs.append(T2CJourneyLeg(
-                id: "\(index)|\(leg.line.routeID)|\(leg.origin.id)|\(leg.destination.id)",
-                line: leg.line,
-                origin: leg.origin,
-                destination: leg.destination,
-                stations: leg.stations,
-                direction: leg.direction,
-                stopCount: leg.stopCount,
-                departureAt: departAt,
-                arrivalAt: arriveAt,
-                isRealtime: selectedDeparture.isRealtime,
-                transferBuffer: buffer,
-                walkBefore: leg.walkBefore
-            ))
-            readyAt = arriveAt
+    private func loadJourneyFeed() async -> T2CRealtimeFeed? {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["CLERMONTARD_QA_TIMETABLE"] != nil {
+            return nil
+        }
+        #endif
+
+        if let journeyFeedRequest { return await journeyFeedRequest.value }
+        if Date().timeIntervalSince(journeyFeedCheckedAt) < 20 { return journeyFeed }
+        let url = URL(string: "https://proxy.transport.data.gouv.fr/resource/t2c-clermont-gtfs-rt-trip-update")
+        guard let url else { return nil }
+        let loader = Task<T2CRealtimeFeed?, Never> {
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try? T2CRealtimeFeed(data: data, now: .now)
+        }
+        journeyFeedRequest = loader
+        let result = await loader.value
+        journeyFeed = result
+        journeyFeedCheckedAt = .now
+        journeyFeedRequest = nil
+        return result
+    }
+
+    private func validatedJourneyUpdates(
+        _ feed: T2CRealtimeFeed?, index: GTFSIndex, serviceDays: [String: [Date]]
+    ) -> [JourneyRunKey: JourneyTripUpdate] {
+        let now = Date()
+        guard let feed, T2CRealtimeFeed.isFresh(feed.timestamp, at: now) else {
+            return updatesWithKnownCancellations([:], now: now)
+        }
+        let formatter = DateFormatter()
+        formatter.calendar = parisCalendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = parisCalendar.timeZone
+        formatter.dateFormat = "yyyyMMdd"
+        let serviceStartsByDate = Dictionary(
+            Set(serviceDays.values.flatMap { $0 }).map {
+                (formatter.string(from: $0.addingTimeInterval(12 * 3600)), $0)
+            }, uniquingKeysWith: { first, _ in first }
+        )
+        let routeNames = Dictionary(index.lines.map { ($0.routeID, $0.shortName) }, uniquingKeysWith: { first, _ in first })
+        var updates: [JourneyRunKey: JourneyTripUpdate] = [:]
+        var conflicts = Set<JourneyRunKey>()
+        for (tripID, predictions) in feed.trips {
+            guard let trip = index.journeyTrips[tripID] else { continue }
+            for prediction in predictions {
+                guard let date = prediction.startDate, let start = serviceStartsByDate[date],
+                      serviceDays[trip.info.serviceID]?.contains(start) == true else { continue }
+                if let routeID = prediction.routeID, !routeID.isEmpty,
+                   routeID != trip.info.routeID && routeID != routeNames[trip.info.routeID] { continue }
+                if let startTime = prediction.startTime, !startTime.isEmpty,
+                   gtfsSeconds(startTime) != trip.stops.first?.departure { continue }
+
+                let key = JourneyRunKey(tripID: tripID, serviceStart: start)
+                let timestamp = min(prediction.timestamp ?? feed.timestamp, feed.timestamp)
+                guard T2CRealtimeFeed.isFresh(timestamp, at: now), !conflicts.contains(key) else { continue }
+                var update = JourneyTripUpdate(timestamp: timestamp)
+                if prediction.relationship != .scheduled {
+                    update.unavailable = true
+                } else {
+                    validateStopUpdates(prediction.stops, for: trip, serviceStart: start, into: &update)
+                }
+                if let previous = updates[key] {
+                    if previous.unavailable || update.unavailable {
+                        update.unavailable = true
+                    } else {
+                        updates.removeValue(forKey: key)
+                        conflicts.insert(key)
+                        continue
+                    }
+                }
+                updates[key] = update
+            }
+        }
+        return updatesWithKnownCancellations(updates, now: now)
+    }
+
+    private func updatesWithKnownCancellations(
+        _ fresh: [JourneyRunKey: JourneyTripUpdate], now: Date
+    ) -> [JourneyRunKey: JourneyTripUpdate] {
+        let file = storageDirectory.appending(path: "journey-cancellations.json")
+        let previous = journeyCancellations ?? (try? JSONDecoder().decode(
+            Set<JourneyRunKey>.self, from: Data(contentsOf: file)
+        )) ?? []
+        let cutoff = now.addingTimeInterval(-36 * 3600)
+        var known = previous.filter { $0.serviceStart >= cutoff }
+        for (key, update) in fresh {
+            if update.unavailable {
+                known.insert(key)
+            } else {
+                known.remove(key)
+            }
+        }
+        journeyCancellations = known
+        if known != previous {
+            do {
+                try prepareStorageDirectory()
+                try JSONEncoder().encode(known).write(to: file, options: .atomic)
+            } catch {
+                print("Clermontard : annulations GTFS-RT non enregistrées.")
+            }
+        }
+        var updates = fresh
+        for key in known where updates[key] == nil {
+            updates[key] = JourneyTripUpdate(timestamp: now, unavailable: true)
+        }
+        return updates
+    }
+
+    private func validateStopUpdates(
+        _ predictions: [T2CRealtimeFeed.Stop], for trip: GTFSTripSchedule,
+        serviceStart: Date, into update: inout JourneyTripUpdate
+    ) {
+        var seen = Set<Int>()
+        var coherent = true
+        for prediction in predictions {
+            let matches = trip.stops.indices.filter { offset in
+                let stop = trip.stops[offset]
+                if let sequence = prediction.sequence, sequence != stop.sequence { return false }
+                if let stopID = prediction.id, stopID != stop.stopID { return false }
+                return prediction.sequence != nil || prediction.id != nil
+            }
+            guard matches.count == 1, let offset = matches.first, seen.insert(offset).inserted else {
+                coherent = false
+                continue
+            }
+            if prediction.skipped {
+                update.skippedStops.insert(offset)
+                continue
+            }
+            guard prediction.hasSchedule else { continue }
+            let stop = trip.stops[offset]
+            update.arrivals[offset] = validatedEvent(prediction.arrival, seconds: stop.arrival, serviceStart: serviceStart)
+            update.departures[offset] = validatedEvent(prediction.departure, seconds: stop.departure, serviceStart: serviceStart)
         }
 
-        guard let first = datedLegs.first, let last = datedLegs.last else { return nil }
+        var lastEvent: Date?
+        for offset in seen.sorted() {
+            let arrival = update.arrivals[offset]
+            let departure = update.departures[offset]
+            if let firstEvent = arrival ?? departure, let lastEvent, firstEvent <= lastEvent { coherent = false }
+            if let arrival, let departure, departure < arrival { coherent = false }
+            lastEvent = departure ?? arrival ?? lastEvent
+        }
+        if !coherent {
+            update.arrivals.removeAll()
+            update.departures.removeAll()
+        }
+    }
+
+    private func validatedEvent(
+        _ event: T2CRealtimeFeed.Event?, seconds: TimeInterval?, serviceStart: Date
+    ) -> Date? {
+        guard let seconds else { return nil }
+        let scheduled = serviceStart.addingTimeInterval(seconds)
+        guard let predicted = event?.predictedTime(scheduled: scheduled),
+              abs(predicted.timeIntervalSince(scheduled)) <= 2 * 3600 else { return nil }
+        return predicted
+    }
+
+    private func matchingOccurrences(
+        for update: T2CDeparture, in occurrences: [JourneyOccurrence], trips: [String: GTFSTripSchedule]
+    ) -> [JourneyOccurrence] {
+        let scheduled = update.scheduledAt
+        if let tripID = update.tripID {
+            let exact = occurrences.filter {
+                $0.boarding.tripID == tripID
+                    && abs($0.departureAt.timeIntervalSince(scheduled ?? update.dueAt)) < (scheduled == nil ? 7200 : 60)
+            }
+            if !exact.isEmpty { return exact }
+        }
+        guard let date = scheduled ?? (update.isCancelled && update.estimatedAt == nil ? update.dueAt : nil)
+        else { return [] }
+        let direction = normalize(update.destination ?? "")
+        return occurrences.filter {
+            guard abs($0.departureAt.timeIntervalSince(date)) < 60 else { return false }
+            let headsign = normalize(trips[$0.boarding.tripID]?.info.headsign ?? "")
+            return (update.isCancelled && direction.isEmpty) || (!direction.isEmpty && direction == headsign)
+        }
+    }
+
+    private func connectJourney(
+        first: JourneyRide,
+        following: ArraySlice<[JourneyRide]>,
+        after requestedDeparture: Date
+    ) -> T2CJourney? {
+        let firstWalk = first.candidate.walkBefore
+        let start = first.departureAt.addingTimeInterval(-(firstWalk?.duration ?? 0))
+        guard start >= requestedDeparture else { return nil }
+        var paths = [JourneyPath(lastRide: first, legs: [first.leg(walk: firstWalk, transferBuffer: nil)])]
+
+        for rides in following {
+            var bestByAlightingPlatform: [String: JourneyPath] = [:]
+            for path in paths {
+                for ride in rides {
+                    let transfer = transferWalk(from: path.lastRide, to: ride)
+                    let interval = ride.departureAt.timeIntervalSince(path.lastRide.arrivalAt)
+                    let buffer = interval - transfer.duration
+                    let previousReady = path.lastRide.readyAfterArrival
+                    let nextReady = ride.readyAfterArrival
+                    guard ride.departureAt >= previousReady.addingTimeInterval(transfer.duration),
+                          nextReady < (bestByAlightingPlatform[ride.alighting.id]?.lastRide.readyAfterArrival ?? .distantFuture)
+                    else { continue }
+                    let leg = ride.leg(walk: transfer.segment, transferBuffer: buffer)
+                    bestByAlightingPlatform[ride.alighting.id] = JourneyPath(lastRide: ride, legs: path.legs + [leg])
+                }
+            }
+            paths = Array(bestByAlightingPlatform.values)
+            if paths.isEmpty { return nil }
+        }
+
+        guard let best = paths.min(by: { $0.lastRide.arrivalAt < $1.lastRide.arrivalAt }) else { return nil }
         return T2CJourney(
-            id: datedLegs.map(\.id).joined(separator: "|") + "|\(Int(first.departureAt.timeIntervalSince1970))",
-            legs: datedLegs,
-            departureAt: first.departureAt,
-            arrivalAt: last.arrivalAt,
-            directWalk: nil
+            id: best.legs.map(\.id).joined(separator: "|"),
+            legs: best.legs, departureAt: start, arrivalAt: best.lastRide.arrivalAt, directWalk: nil
         )
+    }
+
+    private func transferWalk(from previous: JourneyRide, to next: JourneyRide) -> (
+        duration: TimeInterval, segment: T2CWalkingSegment?
+    ) {
+        let planned = next.candidate.walkBefore
+        var distance = planned?.distance ?? 0
+        if let fromLat = previous.alighting.latitude, let fromLon = previous.alighting.longitude,
+           let toLat = next.boarding.latitude, let toLon = next.boarding.longitude {
+            let from = CLLocation(latitude: fromLat, longitude: fromLon)
+            let to = CLLocation(latitude: toLat, longitude: toLon)
+            distance = max(distance, from.distance(from: to))
+        }
+        // Platform coordinates give a lower bound. Keep a separate boarding margin.
+        let duration = max(planned?.duration ?? 0, distance)
+        guard planned != nil || distance >= 50 else { return (duration, nil) }
+        return (duration, T2CWalkingSegment(
+            origin: previous.candidate.destination, destination: next.candidate.origin,
+            distance: distance, duration: duration
+        ))
     }
 
     private func walkingDistance(from lhs: NearbyStation, to rhs: NearbyStation) -> CLLocationDistance? {
@@ -346,29 +745,35 @@ actor T2CService {
         return left.flatMap { a in right.map { a.distance(from: $0) } }.min()
     }
 
-    private func journeyDepartures(for leg: JourneyCandidateLeg) async -> [T2CDeparture] {
+    private func journeyDepartures(
+        for leg: JourneyCandidateLeg, window: ClosedRange<Date>
+    ) async throws -> JourneyDepartureCache {
         let cacheKey = leg.origin.id + "|" + leg.line.routeID
-        if let cached = journeyDepartureCache[cacheKey],
-           Date().timeIntervalSince(cached.loadedAt) < 20 {
-            return cached.departures
+        let stopIDs = leg.origin.platforms.filter { $0.routeIDs.contains(leg.line.routeID) }.map(\.id)
+        if window.lowerBound.timeIntervalSinceNow > 6 * 3600 {
+            loadTimetableSnapshots()
+            let cancellations = stopIDs.flatMap {
+                timetableSnapshots?[$0 + "|" + leg.line.routeID]?.result.cancelledDepartures ?? []
+            }
+            return JourneyDepartureCache(loadedAt: .now, departures: cancellations, issue: nil)
+        }
+        if let cached = journeyDepartureCache[cacheKey], Date().timeIntervalSince(cached.loadedAt) < 20 {
+            return cached
         }
 
-        var departures: [T2CDeparture] = []
-        for platform in leg.origin.platforms where platform.routeIDs.contains(leg.line.routeID) {
-            guard let result = try? await getTimetable(stopID: platform.id, line: leg.line, limit: 40) else { continue }
-            departures.append(contentsOf: result.realtimeDepartures)
-            departures.append(contentsOf: result.theoreticalDepartures)
+        let results = await getTimetables(stopIDs: stopIDs, line: leg.line, limit: 40, allowStale: false)
+        try Task.checkCancellation()
+        loadTimetableSnapshots()
+        let knownCancellations = stopIDs.flatMap {
+            timetableSnapshots?[$0 + "|" + leg.line.routeID]?.result.cancelledDepartures ?? []
         }
-        var unique: [String: T2CDeparture] = [:]
-        for departure in departures where !departure.isCancelled {
-            let key = "\(Int(departure.dueAt.timeIntervalSince1970))|\(normalize(departure.destination ?? ""))"
-            if unique[key] == nil || (departure.isRealtime && unique[key]?.isRealtime != true) {
-                unique[key] = departure
-            }
-        }
-        let sorted = unique.values.sorted { $0.dueAt < $1.dueAt }
-        journeyDepartureCache[cacheKey] = JourneyDepartureCache(loadedAt: .now, departures: sorted)
-        return sorted
+        let snapshot = JourneyDepartureCache(
+            loadedAt: .now,
+            departures: results.values.flatMap { $0.realtimeDepartures + $0.cancelledDepartures } + knownCancellations,
+            issue: results.values.compactMap(\.issue).first
+        )
+        journeyDepartureCache[cacheKey] = snapshot
+        return snapshot
     }
 
     // MARK: - Directions
@@ -404,28 +809,13 @@ actor T2CService {
 
     func getGlobalAlerts() async throws -> [T2CAlert] {
 
-        let (data, response) =
-            try await URLSession.shared.data(
-                from: globalAlertsURL
-            )
-
-        guard let httpResponse =
-                response as? HTTPURLResponse,
-              200..<300 ~= httpResponse.statusCode
-        else {
-            throw T2CServiceError.invalidResponse
-        }
-
-        return try JSONDecoder().decode(
-            [T2CAlert].self,
-            from: data
-        )
+        try await fetchAlerts(from: globalAlertsURL, key: "", lifetime: 30)
     }
 
     // MARK: - Alertes ligne
 
     func getAlerts(
-        for lineID: String
+        for lineID: String, maxAge: TimeInterval = 60
     ) async throws -> [T2CAlert] {
 
         guard let encodedLineID =
@@ -452,27 +842,274 @@ actor T2CService {
             throw T2CServiceError.invalidURL
         }
 
-        let (data, response) =
-            try await URLSession.shared.data(
-                from: url
-            )
+        return try await fetchAlerts(from: url, key: lineID, lifetime: maxAge)
+    }
 
-        guard let httpResponse =
-                response as? HTTPURLResponse,
-              200..<300 ~= httpResponse.statusCode
-        else {
-            throw T2CServiceError.invalidResponse
+    private func fetchAlerts(from url: URL, key: String, lifetime: TimeInterval) async throws -> [T2CAlert] {
+        try Task.checkCancellation()
+        if let cached = alertResponses[key], Date().timeIntervalSince(cached.loadedAt) < lifetime {
+            return cached.alerts
         }
-
-        return try JSONDecoder().decode(
-            [T2CAlert].self,
-            from: data
-        )
+        if let pending = alertRequests[key] {
+            let alerts = try await pending.value
+            try Task.checkCancellation()
+            return alerts
+        }
+        let task = Task {
+            let request = URLRequest(url: url, timeoutInterval: 8)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+                throw T2CServiceError.invalidResponse
+            }
+            return try JSONDecoder().decode([T2CAlert].self, from: data)
+        }
+        alertRequests[key] = task
+        defer { alertRequests[key] = nil }
+        let alerts = try await task.value
+        alertResponses[key] = (.now, alerts)
+        try Task.checkCancellation()
+        return alerts
     }
 
     // MARK: - Horaires
 
+    func cachedDepartures(stopIDs: [String], lineID: String) -> [T2CDeparture] {
+        loadTimetableSnapshots()
+        let now = Date()
+        return stopIDs.flatMap { stopID -> [T2CDeparture] in
+            guard let snapshot = timetableSnapshots?[stopID + "|" + lineID],
+                  now.timeIntervalSince(snapshot.receivedAt) < 86_400 else { return [] }
+            let result = snapshot.result
+            let available = (result.realtimeDepartures + result.theoreticalDepartures).filter { candidate in
+                !result.cancelledDepartures.contains { sameRun($0, candidate) }
+            }
+            return (available + result.cancelledDepartures)
+                .filter { ($0.isCancelled ? $0.scheduledAt ?? $0.dueAt : $0.dueAt) > now }
+                .map { departure in
+                    var cached = departure
+                    cached.isCached = true
+                    return cached
+                }
+        }.reduce(into: [String: T2CDeparture]()) { unique, departure in
+            if unique[departure.id]?.isCancelled != true { unique[departure.id] = departure }
+        }.values.sorted { $0.dueAt < $1.dueAt }
+    }
+
+    func getTimetables(
+        stopIDs: [String], line: T2CLine, limit: Int, allowStale: Bool = true,
+        onPlatform: (@MainActor @Sendable (String, T2CTimetableResult) -> Void)? = nil
+    ) async -> [String: T2CTimetableResult] {
+        #if DEBUG
+        let delayedStop = ProcessInfo.processInfo.environment["CLERMONTARD_QA_SLOW_PLATFORM"] == "1"
+            && Set(stopIDs).count > 1 ? stopIDs.max() : nil
+        #endif
+        return await withTaskGroup(of: (String, T2CTimetableResult).self) { group in
+            for stopID in Set(stopIDs) {
+                group.addTask {
+                    do {
+                        #if DEBUG
+                        if stopID == delayedStop { try await Task.sleep(for: .seconds(8)) }
+                        #endif
+                        let result = try await self.getTimetable(
+                            stopID: stopID, line: line, limit: limit, allowStale: allowStale
+                        )
+                        return (stopID, result)
+                    } catch {
+                        let issue = self.timetableIssue(for: error)
+                        return (stopID, T2CTimetableResult(
+                            realtimeDepartures: [], theoreticalDepartures: [], cancelledDepartures: [],
+                            messages: [], issue: issue
+                        ))
+                    }
+                }
+            }
+            var results: [String: T2CTimetableResult] = [:]
+            for await (stopID, result) in group {
+                guard !Task.isCancelled else { break }
+                results[stopID] = result
+                if let onPlatform { await onPlatform(stopID, result) }
+            }
+            return results
+        }
+    }
+
     func getTimetable(
+        stopID: String,
+        line: T2CLine,
+        limit: Int = 10,
+        allowStale: Bool = true
+    ) async throws -> T2CTimetableResult {
+        let key = stopID + "|" + line.routeID
+        loadTimetableSnapshots()
+        let response: T2CTimetableResult?
+        let issue: T2CTimetableIssue?
+
+        do {
+            let fetched = try await fetchTimetable(stopID: stopID, line: line, limit: 40)
+            response = fetched
+            issue = fetched.issue
+        } catch {
+            try Task.checkCancellation()
+            response = nil
+            issue = timetableIssue(for: error)
+        }
+
+        try Task.checkCancellation()
+        let now = Date()
+        let snapshot = timetableSnapshots?[key]
+        let previous = snapshot.flatMap { now.timeIntervalSince($0.receivedAt) < 86_400 ? $0.result : nil }
+        let announcedCancellations = response?.cancelledDepartures ?? []
+        let knownCancellations = (previous?.cancelledDepartures ?? []).filter { old in
+            max(old.scheduledAt ?? old.dueAt, old.dueAt) >= now.addingTimeInterval(-3600)
+                && !announcedCancellations.contains { sameRun($0, old) }
+        }
+        let cancellations = (announcedCancellations + knownCancellations).sorted { $0.dueAt < $1.dueAt }
+        let isAvailable: (T2CDeparture) -> Bool = { departure in
+            departure.dueAt > now && !cancellations.contains { self.sameRun($0, departure) }
+        }
+
+        if let response {
+            let hasOnlyStalePredictions = !response.realtimeDepartures.isEmpty
+                && !response.realtimeDepartures.contains { $0.isFresh(at: now) }
+                && response.theoreticalDepartures.isEmpty && announcedCancellations.isEmpty
+            if !hasOnlyStalePredictions || previous == nil {
+                let latest = T2CTimetableResult(
+                    realtimeDepartures: response.realtimeDepartures,
+                    theoreticalDepartures: response.theoreticalDepartures,
+                    cancelledDepartures: cancellations, messages: response.messages
+                )
+                storeTimetableSnapshot(TimetableSnapshot(receivedAt: now, result: latest), key: key)
+            }
+        }
+
+        let realtime = response?.realtimeDepartures.filter {
+            $0.isFresh(at: now) && isAvailable($0)
+        } ?? []
+        var theoretical = response?.theoreticalDepartures.filter { departure in
+            isAvailable(departure) && !realtime.contains { sameRun($0, departure) }
+        } ?? []
+        if realtime.isEmpty && theoretical.isEmpty {
+            do {
+                theoretical = try await scheduledDepartures(stopID: stopID, line: line).filter(isAvailable)
+            } catch {
+                try Task.checkCancellation()
+                if response == nil && previous == nil {
+                    throw issue ?? T2CTimetableIssue.serverUnavailable
+                }
+            }
+        }
+        if issue != nil && theoretical.isEmpty {
+            theoretical = previous?.theoreticalDepartures.filter(isAvailable) ?? []
+        }
+
+        let canShowStale = allowStale && realtime.isEmpty
+            && (issue == nil || issue == .offline || theoretical.isEmpty)
+        let staleSource = issue == nil ? response?.realtimeDepartures : previous?.realtimeDepartures
+        let stale: [T2CDeparture] = canShowStale ? (staleSource ?? []).filter {
+            !$0.isFresh(at: now) || issue != nil
+        }.filter(isAvailable).map { departure in
+            var cached = departure
+            cached.isCached = true
+            return cached
+        } : []
+        return T2CTimetableResult(
+            realtimeDepartures: Array((realtime + stale).prefix(limit)),
+            theoreticalDepartures: stale.isEmpty ? Array(theoretical.prefix(limit)) : [],
+            cancelledDepartures: Array(cancellations.filter { ($0.scheduledAt ?? $0.dueAt) > now }.prefix(limit)),
+            messages: response?.messages ?? previous?.messages ?? [], issue: issue
+        )
+    }
+
+    private func sameRun(_ lhs: T2CDeparture, _ rhs: T2CDeparture) -> Bool {
+        if let left = lhs.tripID, let right = rhs.tripID, left == right {
+            return parisCalendar.isDate(lhs.scheduledAt ?? lhs.dueAt, inSameDayAs: rhs.scheduledAt ?? rhs.dueAt)
+        }
+        guard let leftDate = lhs.scheduledAt ?? (lhs.estimatedAt == nil ? lhs.dueAt : nil),
+              let rightDate = rhs.scheduledAt ?? (rhs.estimatedAt == nil ? rhs.dueAt : nil),
+              abs(leftDate.timeIntervalSince(rightDate)) < 60 else { return false }
+        let left = normalize(lhs.destination ?? "")
+        let right = normalize(rhs.destination ?? "")
+        return left.isEmpty || right.isEmpty || left == right
+    }
+
+    private var timetableSnapshotFile: URL {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["CLERMONTARD_QA_TIMETABLE"] != nil {
+            return storageDirectory.appending(path: "qa-timetables.json")
+        }
+        #endif
+        return storageDirectory.appending(path: "timetables.json")
+    }
+
+    private func loadTimetableSnapshots() {
+        guard timetableSnapshots == nil else { return }
+        let file = timetableSnapshotFile
+        timetableSnapshots = (try? JSONDecoder().decode(
+            [String: TimetableSnapshot].self, from: Data(contentsOf: file)
+        )) ?? [:]
+    }
+
+    private func storeTimetableSnapshot(_ snapshot: TimetableSnapshot, key: String) {
+        timetableSnapshots?[key] = snapshot
+        guard let timetableSnapshots else { return }
+        let oldestAllowed = snapshot.receivedAt.addingTimeInterval(-86_400)
+        let retained = Dictionary(uniqueKeysWithValues: timetableSnapshots
+            .filter { $0.value.receivedAt >= oldestAllowed }
+            .sorted { $0.value.receivedAt > $1.value.receivedAt }
+            .prefix(150).map { ($0.key, $0.value) })
+        self.timetableSnapshots = retained
+        guard timetableWriteTask == nil else { return }
+        timetableWriteTask = Task {
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            flushTimetableSnapshots()
+        }
+    }
+
+    func flushPendingTimetableWrites() {
+        guard let timetableWriteTask else { return }
+        timetableWriteTask.cancel()
+        flushTimetableSnapshots()
+    }
+
+    private func flushTimetableSnapshots() {
+        timetableWriteTask = nil
+        guard let timetableSnapshots else { return }
+        do {
+            try prepareStorageDirectory()
+            try JSONEncoder().encode(timetableSnapshots)
+                .write(to: timetableSnapshotFile, options: .atomic)
+        } catch {
+            print("Clermontard : cache horaires non enregistré.")
+        }
+    }
+
+    nonisolated private func timetableIssue(for error: Error) -> T2CTimetableIssue {
+        if let issue = error as? T2CTimetableIssue { return issue }
+        if error is DecodingError { return .invalidData }
+        if let error = error as? URLError,
+           [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed].contains(error.code) {
+            return .offline
+        }
+        return .serverUnavailable
+    }
+
+    private func scheduledDepartures(stopID: String, line: T2CLine) async throws -> [T2CDeparture] {
+        let index = try await getGTFSIndex()
+        let now = Date()
+        let key = stopID + "|" + line.routeID
+        return (index.scheduledDeparturesByStopAndRoute[key] ?? [])
+            .filter { $0.dueAt > now && $0.dueAt <= now.addingTimeInterval(6 * 3600) }
+            .map {
+                T2CDeparture(
+                    routeID: line.routeID, routeName: line.shortName, stopID: stopID,
+                    destination: passengerDestination($0.destination, for: line), dueAt: $0.dueAt,
+                    scheduledAt: $0.dueAt, estimatedAt: nil, status: nil, theoretical: true, info: nil,
+                    tripID: $0.tripID
+                )
+            }
+    }
+
+    private func fetchTimetable(
         stopID: String,
         line: T2CLine,
         limit: Int = 10
@@ -498,25 +1135,14 @@ actor T2CService {
             throw T2CServiceError.invalidURL
         }
 
-        let (data, response) =
-            try await URLSession.shared.data(
-                from: url
-            )
-
-        guard let httpResponse =
-                response as? HTTPURLResponse,
-              200..<300 ~= httpResponse.statusCode
-        else {
-            throw T2CServiceError.invalidResponse
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        let payload = try await rawTimetable(for: request, url: url, stopID: stopID, line: line)
+        let rawResponse = payload.response
+        guard let rawDepartures = rawResponse.timetable?.timetable else {
+            throw T2CTimetableIssue.invalidData
         }
-
-        let rawResponse = try JSONDecoder().decode(
-            RawTimetableResponse.self,
-            from: data
-        )
-
-        let rawDepartures =
-            rawResponse.timetable?.timetable ?? []
+        let dataDate = payload.dataDate
+        var invalidDates = false
 
         let referencedLineIDs = Set(
             (rawResponse.referentialLine ?? [])
@@ -531,7 +1157,7 @@ actor T2CService {
         for raw in rawDepartures {
 
             guard matchesLine(raw.lineID, line: line)
-                    || raw.lineID.map { referencedLineIDs.contains(normalize($0)) } == true else {
+                    || raw.lineID.map({ referencedLineIDs.contains(normalize($0)) }) == true else {
                 continue
             }
 
@@ -546,6 +1172,7 @@ actor T2CService {
             guard let dueDate =
                     estimatedDate ?? scheduledDate
             else {
+                invalidDates = true
                 continue
             }
 
@@ -553,13 +1180,15 @@ actor T2CService {
                 routeID: raw.lineID,
                 routeName: line.shortName,
                 stopID: stopID,
-                destination: raw.destination,
+                destination: passengerDestination(raw.destination, for: line),
                 dueAt: dueDate,
                 scheduledAt: scheduledDate,
                 estimatedAt: estimatedDate,
                 status: raw.departureStatus,
                 theoretical: raw.theoretical,
-                info: cleanHTML(raw.info ?? "")
+                info: cleanHTML(raw.info ?? ""),
+                receivedAt: dataDate,
+                tripID: raw.tripID
             )
 
             if departure.isCancelled {
@@ -582,34 +1211,8 @@ actor T2CService {
             }
         }
 
-        // Le référentiel QR T2C peut rester sur l'ancienne numérotation alors
-        // que le GTFS public contient déjà la nouvelle ligne. Dans ce cas, on
-        // affiche les horaires théoriques officiels du GTFS au lieu d'annoncer
-        // à tort qu'aucun passage n'existe.
-        if realtime.isEmpty, theoretical.isEmpty, cancelled.isEmpty,
-           let gtfsIndex {
-            let key = stopID + "|" + line.routeID
-            let now = Date()
-            theoretical = (gtfsIndex.scheduledDeparturesByStopAndRoute[key] ?? [])
-                .filter {
-                    $0.dueAt >= now.addingTimeInterval(-60)
-                        && $0.dueAt <= now.addingTimeInterval(6 * 3600)
-                }
-                .prefix(limit)
-                .map {
-                    T2CDeparture(
-                        routeID: line.routeID,
-                        routeName: line.shortName,
-                        stopID: stopID,
-                        destination: $0.destination,
-                        dueAt: $0.dueAt,
-                        scheduledAt: $0.dueAt,
-                        estimatedAt: nil,
-                        status: nil,
-                        theoretical: true,
-                        info: nil
-                    )
-                }
+        if invalidDates && realtime.isEmpty && theoretical.isEmpty && cancelled.isEmpty {
+            throw T2CTimetableIssue.invalidData
         }
 
         realtime.sort {
@@ -670,57 +1273,227 @@ actor T2CService {
                 Array(theoretical.prefix(limit)),
             cancelledDepartures:
                 Array(cancelled.prefix(limit)),
-            messages: messages
+            messages: messages,
+            issue: invalidDates ? .invalidData : nil
         )
+    }
+
+    private func rawTimetable(
+        for request: URLRequest, url: URL, stopID: String, line: T2CLine
+    ) async throws -> RawTimetablePayload {
+        try Task.checkCancellation()
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["CLERMONTARD_QA_TIMETABLE"] != nil {
+            return try await loadRawTimetable(request, stopID: stopID, line: line)
+        }
+        #endif
+
+        if let payload = timetableResponses[url], Date().timeIntervalSince(payload.loadedAt) < 10 {
+            return payload
+        }
+        if let pending = timetableRequests[url] { return try await pending.value }
+
+        let task = Task { try await loadRawTimetable(request, stopID: stopID, line: line) }
+        timetableRequests[url] = task
+        defer { timetableRequests[url] = nil }
+        let payload = try await task.value
+        timetableResponses = timetableResponses.filter { payload.loadedAt.timeIntervalSince($0.value.loadedAt) < 10 }
+        timetableResponses[url] = payload
+        try Task.checkCancellation()
+        return payload
+    }
+
+    private func loadRawTimetable(
+        _ request: URLRequest, stopID: String, line: T2CLine
+    ) async throws -> RawTimetablePayload {
+        let (data, response) = try await timetableResponse(for: request, stopID: stopID, line: line)
+        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+            throw T2CTimetableIssue.serverUnavailable
+        }
+        let decoded = try JSONDecoder().decode(RawTimetableResponse.self, from: data)
+        guard decoded.timetable?.timetable != nil else { throw T2CTimetableIssue.invalidData }
+        let loadedAt = Date()
+        let age = http.value(forHTTPHeaderField: "Age").flatMap(Int.init) ?? 0
+        return RawTimetablePayload(
+            response: decoded, loadedAt: loadedAt,
+            dataDate: loadedAt.addingTimeInterval(-TimeInterval(min(max(0, age), 86_400)))
+        )
+    }
+
+    private func timetableResponse(
+        for request: URLRequest, stopID: String, line: T2CLine
+    ) async throws -> (Data, URLResponse) {
+        #if DEBUG
+        // Device Hub passes the scenario at launch. Fixtures use a separate timetable cache.
+        if let scenario = ProcessInfo.processInfo.environment["CLERMONTARD_QA_TIMETABLE"],
+           let url = request.url {
+            if scenario == "offline" { throw URLError(.notConnectedToInternet) }
+            if scenario == "timeout" { throw URLError(.timedOut) }
+
+            let status = scenario == "503" ? 503 : 200
+            let headers = scenario == "stale" ? ["Age": "480"] : [:]
+            guard let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)
+            else { throw T2CServiceError.invalidResponse }
+
+            if scenario == "invalid" { return (Data("<html>Erreur</html>".utf8), http) }
+            var passages: [[String: Any]] = []
+            if ["live", "stale", "theoretical", "cancelled"].contains(scenario) {
+                let scheduled = try await scheduledDepartures(stopID: stopID, line: line).first
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "fr_FR")
+                formatter.timeZone = parisCalendar.timeZone
+                formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+                let now = Date()
+                let dueAt = scenario == "cancelled"
+                    ? (scheduled?.dueAt ?? now.addingTimeInterval(600))
+                    : now.addingTimeInterval(600)
+                var passage: [String: Any] = [
+                    "datetime": formatter.string(from: dueAt), "line_id": line.shortName,
+                    "destination": scheduled?.destination ?? line.shortName,
+                    "theorique": scenario == "theoretical"
+                ]
+                if scenario == "live" || scenario == "stale" {
+                    passage["datetime_estimated"] = formatter.string(from: dueAt.addingTimeInterval(60))
+                } else if scenario == "cancelled" {
+                    passage["departure_status"] = "cancelled"
+                    if let tripID = scheduled?.tripID { passage["trip_id"] = tripID }
+                }
+                passages = [passage]
+            }
+            let body = try JSONSerialization.data(withJSONObject: ["timetable": ["timetable": passages]])
+            return (body, http)
+        }
+        #endif
+        return try await URLSession.shared.data(for: request)
     }
 
     // MARK: - GTFS
 
-    private func getGTFSIndex() async throws
-        -> GTFSIndex {
+    private func getGTFSIndex() async throws -> GTFSIndex {
+        let now = Date()
+        startReadingStoredGTFSIfNeeded(at: now)
+        await gtfsReadTask?.value
 
         if let gtfsIndex {
+            if gtfsRefreshTask == nil, now >= nextGTFSCheck {
+                startGTFSRefresh()
+            }
             return gtfsIndex
         }
 
-        let metadata =
-            try await getDatasetMetadata()
+        if gtfsRefreshTask == nil { startGTFSRefresh() }
+        guard let gtfsRefreshTask else { throw T2CServiceError.invalidGTFS }
+        return try await gtfsRefreshTask.value
+    }
 
-        let gtfsURL =
-            try findGTFSURL(
-                in: metadata
-            )
-        gtfsResourceURL = gtfsURL
+    private func startReadingStoredGTFSIfNeeded(at date: Date) {
+        guard gtfsReadTask == nil, gtfsRefreshTask == nil,
+              gtfsIndexDate.map({ !parisCalendar.isDate($0, inSameDayAs: date) }) ?? true,
+              gtfsReadDate.map({ !parisCalendar.isDate($0, inSameDayAs: date) }) ?? true,
+              FileManager.default.fileExists(atPath: storedArchive.path) else { return }
+        gtfsReadDate = date
+        gtfsReadTask = Task {
+            defer { gtfsReadTask = nil }
+            let archive = storedArchive
+            guard let index = try? await Task.detached(priority: .utility, operation: {
+                try self.buildGTFSIndex(archiveURL: archive)
+            }).value else { return }
 
-        let (temporaryURL, response) =
-            try await URLSession.shared.download(
-                from: gtfsURL
-            )
-
-        guard let httpResponse =
-                response as? HTTPURLResponse,
-              200..<300 ~= httpResponse.statusCode
-        else {
-            throw T2CServiceError.invalidResponse
+            let catalog = readCatalog()
+            if let catalog { cachedGTFSValidators = catalog.validators }
+            applyGTFSIndex(index)
+            if catalog == nil { saveCatalog(index) }
         }
+    }
 
-        let index =
-            try buildGTFSIndex(
-                archiveURL: temporaryURL
+    private func startGTFSRefresh() {
+        gtfsRefreshTask = Task {
+            defer { gtfsRefreshTask = nil }
+            do {
+                let index = try await refreshGTFS()
+                nextGTFSCheck = Date().addingTimeInterval(3600)
+                return index
+            } catch {
+                nextGTFSCheck = Date().addingTimeInterval(300)
+                throw error
+            }
+        }
+    }
+
+    private func refreshGTFS() async throws -> GTFSIndex {
+        #if DEBUG
+        if let scenario = ProcessInfo.processInfo.environment["CLERMONTARD_QA_GTFS"] {
+            switch scenario {
+            case "offline":
+                throw URLError(.notConnectedToInternet)
+            case "invalid":
+                let invalidArchive = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+                try Data("Archive GTFS illisible".utf8).write(to: invalidArchive)
+                defer { try? FileManager.default.removeItem(at: invalidArchive) }
+                return try buildGTFSIndex(archiveURL: invalidArchive)
+            case "removed":
+                if let gtfsIndex {
+                    let updated = GTFSIndex(
+                        stations: gtfsIndex.stations.filter { normalize($0.name) != "jaude" },
+                        lines: gtfsIndex.lines, directionsByRoute: gtfsIndex.directionsByRoute,
+                        stopsByDirection: gtfsIndex.stopsByDirection,
+                        scheduledDeparturesByStopAndRoute: gtfsIndex.scheduledDeparturesByStopAndRoute,
+                        journeyTrips: gtfsIndex.journeyTrips, boardings: gtfsIndex.boardings,
+                        calendarText: gtfsIndex.calendarText, calendarDatesText: gtfsIndex.calendarDatesText
+                    )
+                    applyGTFSIndex(updated)
+                    return updated
+                }
+            default:
+                break
+            }
+        }
+        #endif
+
+        let resource = try findGTFSURL(in: try await getDatasetMetadata())
+        var request = URLRequest(url: resource, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        if let validators = cachedGTFSValidators, validators.resource == resource, gtfsIndex != nil {
+            request.setValue(validators.etag, forHTTPHeaderField: "If-None-Match")
+            request.setValue(validators.lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
+        let (temporaryURL, response) = try await URLSession.shared.download(for: request)
+        guard let http = response as? HTTPURLResponse else { throw T2CServiceError.invalidResponse }
+        if http.statusCode == 304, let gtfsIndex { return gtfsIndex }
+        guard 200..<300 ~= http.statusCode else { throw T2CServiceError.invalidResponse }
+
+        let index = try await Task.detached(priority: .utility) {
+            try self.buildGTFSIndex(archiveURL: temporaryURL)
+        }.value
+        do {
+            try prepareStorageDirectory()
+            try Data(contentsOf: temporaryURL).write(to: storedArchive, options: .atomic)
+            cachedGTFSValidators = GTFSValidators(
+                resource: resource, etag: http.value(forHTTPHeaderField: "ETag"),
+                lastModified: http.value(forHTTPHeaderField: "Last-Modified")
             )
-
-        self.gtfsIndex = index
-
+            saveCatalog(index)
+        } catch {
+            cachedGTFSValidators = nil
+            print("Clermontard : copie locale du réseau non enregistrée.")
+        }
+        gtfsResourceURL = resource
+        applyGTFSIndex(index)
         return index
+    }
+
+    private func applyGTFSIndex(_ index: GTFSIndex) {
+        gtfsIndex = index
+        gtfsIndexDate = .now
+        shapesGeneration += 1
+        lineShapeCache.removeAll()
+        journeyDepartureCache.removeAll()
     }
 
     private func getDatasetMetadata() async throws
         -> DatasetMetadata {
 
-        let (data, response) =
-            try await URLSession.shared.data(
-                from: datasetURL
-            )
+        let request = URLRequest(url: datasetURL, timeoutInterval: 12)
+        let (data, response) = try await URLSession.shared.data(for: request)
 
         guard let httpResponse =
                 response as? HTTPURLResponse,
@@ -824,7 +1597,7 @@ actor T2CService {
 
     // MARK: - Construction index GTFS
 
-    private func buildGTFSIndex(
+    nonisolated private func buildGTFSIndex(
         archiveURL: URL
     ) throws -> GTFSIndex {
 
@@ -851,14 +1624,10 @@ actor T2CService {
                 from: archive
             )
 
-        let stopTimesText =
-            try extractText(
-                "stop_times.txt",
-                from: archive
-            )
-
-        let calendarText = try extractText("calendar.txt", from: archive)
-        let calendarDatesText = try extractText("calendar_dates.txt", from: archive)
+        let calendarText = archive["calendar.txt"] == nil ? "" : try extractText("calendar.txt", from: archive)
+        let calendarDatesText = archive["calendar_dates.txt"] == nil
+            ? "" : try extractText("calendar_dates.txt", from: archive)
+        guard !calendarText.isEmpty || !calendarDatesText.isEmpty else { throw T2CServiceError.invalidGTFS }
 
         let lines =
             parseRoutesCSV(
@@ -872,8 +1641,27 @@ actor T2CService {
 
         let allowedRouteIDs = Set(lines.map(\.routeID))
 
-        let trips = parseTripsCSV(tripsText).filter {
+        let rawTrips = parseTripsCSV(tripsText).filter {
             allowedRouteIDs.contains($0.value.routeID)
+        }
+
+        // Le flux GTFS conserve parfois AvanC-Breuil comme girouette de la
+        // E7, mais son terminus voyageurs est Gaillard.
+        let e7RouteIDs = Set(lines.filter {
+            normalize($0.shortName) == "e7"
+        }.map(\.routeID))
+        let trips = rawTrips.mapValues { trip in
+            guard e7RouteIDs.contains(trip.routeID),
+                  normalize(trip.headsign).contains("avancbreuil") else {
+                return trip
+            }
+            return TripInfo(
+                routeID: trip.routeID,
+                serviceID: trip.serviceID,
+                shapeID: trip.shapeID,
+                directionID: trip.directionID,
+                headsign: "Gaillard"
+            )
         }
 
         let directions =
@@ -888,37 +1676,36 @@ actor T2CService {
         )
 
         let routeData =
-            buildRouteStopsStreaming(
-                stopTimesText: stopTimesText,
+            try buildRouteStopsStreaming(
+                archive: archive,
                 trips: trips,
                 stops: stops,
                 activeServiceDates: activeServiceDates
             )
 
         let routeStops = routeData.stops
+        let stations = buildStations(text: stopsText, lines: lines, routesByStop: routeData.routesByStop)
+        guard !lines.isEmpty, !stations.isEmpty, !routeStops.isEmpty else { throw T2CServiceError.invalidGTFS }
 
         return GTFSIndex(
-            stations: buildStations(text: stopsText, lines: lines, directions: directions, routeStops: routeStops),
+            stations: stations,
             lines: lines,
             directionsByRoute:
                 directions,
             stopsByDirection:
                 routeStops,
             scheduledDeparturesByStopAndRoute:
-                routeData.departures
+                routeData.departures,
+            journeyTrips: routeData.journeyTrips,
+            boardings: routeData.boardings,
+            calendarText: calendarText,
+            calendarDatesText: calendarDatesText
         )
     }
 
-    private func buildStations(text: String, lines: [T2CLine], directions: [String: [T2CDirection]], routeStops: [String: [T2CStop]]) -> [NearbyStation] {
-        var routesByStop: [String: Set<String>] = [:]
-        for line in lines {
-            for direction in directions[line.routeID] ?? [] {
-                let key = makeDirectionKey(routeID: line.routeID, directionID: direction.directionID, directionName: direction.name)
-                for stop in routeStops[key] ?? [] {
-                    routesByStop[stop.stopID, default: []].insert(line.routeID)
-                }
-            }
-        }
+    nonisolated private func buildStations(
+        text: String, lines: [T2CLine], routesByStop: [String: Set<String>]
+    ) -> [NearbyStation] {
         let rows = parseCSV(text)
         guard let first = rows.first else { return [] }
         let headers = normalizedHeaders(first)
@@ -955,6 +1742,37 @@ actor T2CService {
         return stations.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    nonisolated private func forEachStopTimesLine(
+        in archive: Archive, consume: (String) -> Void
+    ) throws {
+        let filename = "stop_times.txt"
+        guard let entry = archive[filename] else { throw T2CServiceError.gtfsFileNotFound(filename) }
+        var pending = Data()
+
+        func consumeLine(_ bytes: Data) throws {
+            let line = bytes.last == 13 ? bytes.dropLast() : bytes[...]
+            guard let text = String(bytes: line, encoding: .utf8) else { throw T2CServiceError.invalidGTFS }
+            if !text.isEmpty { consume(text) }
+        }
+
+        let checksum = try archive.extract(entry) { chunk in
+            var start = chunk.startIndex
+            while let newline = chunk[start...].firstIndex(of: 10) {
+                if pending.isEmpty {
+                    try consumeLine(chunk[start..<newline])
+                } else {
+                    pending.append(contentsOf: chunk[start..<newline])
+                    try consumeLine(pending)
+                    pending.removeAll(keepingCapacity: true)
+                }
+                start = chunk.index(after: newline)
+            }
+            pending.append(contentsOf: chunk[start...])
+        }
+        guard checksum == entry.checksum else { throw Archive.ArchiveError.invalidCRC32 }
+        try consumeLine(pending)
+    }
+
     nonisolated private func extractText(
         _ filename: String,
         from archive: Archive
@@ -970,12 +1788,10 @@ actor T2CService {
 
         var data = Data()
 
-        _ = try archive.extract(
-            entry,
-            consumer: { chunk in
-                data.append(chunk)
-            }
-        )
+        let checksum = try archive.extract(entry) { chunk in
+            data.append(chunk)
+        }
+        guard checksum == entry.checksum else { throw Archive.ArchiveError.invalidCRC32 }
 
         guard let text =
                 String(
@@ -991,7 +1807,7 @@ actor T2CService {
 
     // MARK: - Routes
 
-    private func parseRoutesCSV(
+    nonisolated private func parseRoutesCSV(
         _ text: String
     ) -> [T2CLine] {
 
@@ -1125,7 +1941,7 @@ actor T2CService {
         }
     }
 
-    private func shouldHideLine(
+    nonisolated private func shouldHideLine(
         _ shortName: String
     ) -> Bool {
 
@@ -1153,7 +1969,7 @@ actor T2CService {
 
     // MARK: - Stops
 
-    private func parseStopsCSV(
+    nonisolated private func parseStopsCSV(
         _ text: String
     ) -> [String: String] {
 
@@ -1402,20 +2218,27 @@ actor T2CService {
         }
     }
 
-    private var parisCalendar: Calendar {
+    nonisolated private var parisCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.locale = Locale(identifier: "fr_FR")
         calendar.timeZone = TimeZone(identifier: "Europe/Paris")!
         return calendar
     }
 
-    private func gtfsSeconds(_ value: String) -> TimeInterval? {
-        let parts = value.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return TimeInterval(parts[0] * 3600 + parts[1] * 60 + parts[2])
+    nonisolated private func serviceDayStart(_ date: Date) -> Date? {
+        parisCalendar.date(bySettingHour: 12, minute: 0, second: 0, of: date)?
+            .addingTimeInterval(-12 * 3600)
     }
 
-    private func buildActiveServiceDates(
+    nonisolated private func gtfsSeconds(_ value: String) -> TimeInterval? {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 3, let hours = Int(parts[0]), hours >= 0,
+              let minutes = Int(parts[1]), (0...59).contains(minutes),
+              let seconds = Int(parts[2]), (0...59).contains(seconds) else { return nil }
+        return TimeInterval(hours) * 3600 + TimeInterval(minutes * 60 + seconds)
+    }
+
+    nonisolated private func buildActiveServiceDates(
         calendarText: String,
         calendarDatesText: String,
         around date: Date
@@ -1460,10 +2283,13 @@ actor T2CService {
                 let serviceID = value(row, at: headers.firstIndex(of: "service_id"))
                 let code = value(row, at: headers.firstIndex(of: "date"))
                 guard relevantCodes.contains(code), !serviceID.isEmpty else { continue }
-                if value(row, at: headers.firstIndex(of: "exception_type")) == "1" {
+                switch value(row, at: headers.firstIndex(of: "exception_type")) {
+                case "1":
                     active[serviceID, default: []].insert(code)
-                } else {
+                case "2":
                     active[serviceID]?.remove(code)
+                default:
+                    break
                 }
             }
         }
@@ -1475,7 +2301,7 @@ actor T2CService {
 
     // MARK: - Directions
 
-    private func buildDirections(
+    nonisolated private func buildDirections(
         trips: [String: TripInfo]
     ) -> [String: [T2CDirection]] {
 
@@ -1530,50 +2356,33 @@ actor T2CService {
 
     /// `stop_times.txt` is the largest GTFS file. Processing each row as it is
     /// decoded avoids retaining hundreds of thousands of temporary arrays.
-    private func buildRouteStopsStreaming(
-        stopTimesText: String,
+    nonisolated private func buildRouteStopsStreaming(
+        archive: Archive,
         trips: [String: TripInfo],
         stops: [String: String],
         activeServiceDates: [String: [Date]]
-    ) -> (stops: [String: [T2CStop]], departures: [String: [GTFSScheduledDeparture]]) {
+    ) throws -> GTFSRouteData {
         var tripIDIndex: Int?
         var stopIDIndex: Int?
         var sequenceIndex: Int?
         var departureTimeIndex: Int?
         var pickupTypeIndex: Int?
+        var arrivalTimeIndex: Int?
+        var dropOffIndex: Int?
         var hasReadHeader = false
         // Un même sens contient de nombreux voyages (journée, renforts et
         // services partiels). Les mélanger arrêt par arrêt produit un parcours
-        // qui n'existe pas. Le fichier étant ordonné par voyage, on compare les
-        // voyages complets au fil de la lecture sans les garder tous en mémoire.
+        // qui n'existe pas. Le plan de ligne conserve un parcours représentatif.
         var bestTripByDirection: [String: [StopSequence]] = [:]
-        var currentTripID: String?
-        var currentTrip: TripInfo?
-        var currentStops: [StopSequence] = []
+        var stopsByTrip: [String: [GTFSTripStop]] = [:]
+        var tripOrder: [String] = []
         var scheduledDepartures: [String: [GTFSScheduledDeparture]] = [:]
+        var journeyTrips: [String: GTFSTripSchedule] = [:]
+        var boardings: [String: [GTFSBoarding]] = [:]
+        var routesByStop: [String: Set<String>] = [:]
+        let serviceStarts = activeServiceDates.mapValues { $0.compactMap(serviceDayStart) }
 
-        func keepCurrentTripIfNeeded() {
-            guard let trip = currentTrip, !currentStops.isEmpty else {
-                currentStops.removeAll(keepingCapacity: true)
-                return
-            }
-            let key = makeDirectionKey(
-                routeID: trip.routeID,
-                directionID: trip.directionID,
-                directionName: trip.headsign
-            )
-            let ordered = currentStops.sorted { $0.sequence < $1.sequence }
-            let candidateCount = Set(ordered.map(\.stopID)).count
-            let previousCount = Set(bestTripByDirection[key, default: []].map(\.stopID)).count
-            if candidateCount > previousCount
-                || (candidateCount == previousCount
-                    && (ordered.last?.sequence ?? 0) > (bestTripByDirection[key]?.last?.sequence ?? 0)) {
-                bestTripByDirection[key] = ordered
-            }
-            currentStops.removeAll(keepingCapacity: true)
-        }
-
-        stopTimesText.enumerateLines { line, _ in
+        try forEachStopTimesLine(in: archive) { line in
             // GTFS stop_times fields are identifiers, times and numeric flags;
             // they contain no free-text commas. This avoids slow Character-by-
             // Character parsing of the 16 MB file on a physical iPhone.
@@ -1589,6 +2398,8 @@ actor T2CService {
                 sequenceIndex = headers.firstIndex(of: "stop_sequence")
                 departureTimeIndex = headers.firstIndex(of: "departure_time")
                 pickupTypeIndex = headers.firstIndex(of: "pickup_type")
+                arrivalTimeIndex = headers.firstIndex(of: "arrival_time")
+                dropOffIndex = headers.firstIndex(of: "drop_off_type")
                 hasReadHeader = true
                 return
             }
@@ -1596,38 +2407,58 @@ actor T2CService {
             guard let tripIDIndex, let stopIDIndex else { return }
             let tripID = self.value(row, at: tripIDIndex)
             let stopID = self.value(row, at: stopIDIndex)
-            if currentTripID != tripID {
-                keepCurrentTripIfNeeded()
-                currentTripID = tripID
-                currentTrip = trips[tripID]
-            }
-            guard let trip = currentTrip, !stopID.isEmpty else { return }
-
-            let sequence = Int(self.value(row, at: sequenceIndex)) ?? Int.max
-            currentStops.append(StopSequence(
-                stopID: stopID,
-                name: stops[stopID] ?? stopID,
-                sequence: sequence,
-                directionID: trip.directionID,
-                directionName: trip.headsign
+            guard trips[tripID] != nil, stops[stopID] != nil,
+                  let sequence = Int(self.value(row, at: sequenceIndex)) else { return }
+            let pickup = self.value(row, at: pickupTypeIndex)
+            let dropOff = self.value(row, at: dropOffIndex)
+            if stopsByTrip[tripID] == nil { tripOrder.append(tripID) }
+            stopsByTrip[tripID, default: []].append(GTFSTripStop(
+                stopID: stopID, sequence: sequence,
+                arrival: self.gtfsSeconds(self.value(row, at: arrivalTimeIndex)),
+                departure: self.gtfsSeconds(self.value(row, at: departureTimeIndex)),
+                canBoard: pickup.isEmpty || pickup == "0",
+                canAlight: dropOff.isEmpty || dropOff == "0"
             ))
+        }
 
-            let pickupType = self.value(row, at: pickupTypeIndex)
-            if pickupType != "1",
-               let seconds = self.gtfsSeconds(self.value(row, at: departureTimeIndex)) {
-                let calendar = self.parisCalendar
-                let key = stopID + "|" + trip.routeID
-                for serviceDate in activeServiceDates[trip.serviceID] ?? [] {
-                    scheduledDepartures[key, default: []].append(
-                        GTFSScheduledDeparture(
-                            destination: trip.headsign,
-                            dueAt: calendar.startOfDay(for: serviceDate).addingTimeInterval(seconds)
-                        )
+        for tripID in tripOrder {
+            guard let trip = trips[tripID], let stopTimes = stopsByTrip[tripID] else { continue }
+            var ordered = stopTimes.sorted { $0.sequence < $1.sequence }
+            if normalize(trip.headsign) == "gaillard",
+               let terminus = ordered.firstIndex(where: { normalize(stops[$0.stopID] ?? "") == "gaillard" }) {
+                ordered = Array(ordered[...terminus])
+            }
+            guard ordered.count >= 2,
+                  zip(ordered, ordered.dropFirst()).allSatisfy({ $0.sequence < $1.sequence }) else { continue }
+            journeyTrips[tripID] = GTFSTripSchedule(info: trip, stops: ordered)
+            let directionKey = makeDirectionKey(
+                routeID: trip.routeID, directionID: trip.directionID, directionName: trip.headsign
+            )
+            let previous = bestTripByDirection[directionKey, default: []]
+            let stopCount = Set(ordered.map(\.stopID)).count
+            let previousCount = Set(previous.map(\.stopID)).count
+            if stopCount > previousCount
+                || (stopCount == previousCount && (ordered.last?.sequence ?? 0) > (previous.last?.sequence ?? 0)) {
+                bestTripByDirection[directionKey] = ordered.map {
+                    StopSequence(
+                        stopID: $0.stopID, name: stops[$0.stopID] ?? $0.stopID, sequence: $0.sequence,
+                        directionID: trip.directionID, directionName: trip.headsign
                     )
                 }
             }
+
+            for (offset, stop) in ordered.enumerated() {
+                routesByStop[stop.stopID, default: []].insert(trip.routeID)
+                guard stop.canBoard, offset < ordered.count - 1, let departure = stop.departure else { continue }
+                let key = stop.stopID + "|" + trip.routeID
+                boardings[key, default: []].append(GTFSBoarding(tripID: tripID, stopIndex: offset, departure: departure))
+                for serviceStart in serviceStarts[trip.serviceID] ?? [] {
+                    scheduledDepartures[key, default: []].append(GTFSScheduledDeparture(
+                        tripID: tripID, destination: trip.headsign, dueAt: serviceStart.addingTimeInterval(departure)
+                    ))
+                }
+            }
         }
-        keepCurrentTripIfNeeded()
 
         let canonicalStops: [String: [T2CStop]] = bestTripByDirection.mapValues { canonical in
             var seenStops = Set<String>()
@@ -1641,9 +2472,10 @@ actor T2CService {
                 )
             }
         }
-        return (
+        return GTFSRouteData(
             stops: canonicalStops,
-            departures: scheduledDepartures.mapValues { $0.sorted { $0.dueAt < $1.dueAt } }
+            departures: scheduledDepartures.mapValues { $0.sorted { $0.dueAt < $1.dueAt } },
+            journeyTrips: journeyTrips, boardings: boardings, routesByStop: routesByStop
         )
     }
 
@@ -2085,7 +2917,16 @@ actor T2CService {
         }
     }
 
-    private func makeDirectionKey(
+    private func passengerDestination(_ destination: String?, for line: T2CLine) -> String? {
+        guard normalize(line.shortName) == "e7",
+              let destination,
+              normalize(destination).contains("avancbreuil") else {
+            return destination
+        }
+        return "Gaillard"
+    }
+
+    nonisolated private func makeDirectionKey(
         routeID: String,
         directionID: String,
         directionName: String
@@ -2106,7 +2947,20 @@ actor T2CService {
 
 // MARK: - GTFS internes
 
-private struct GTFSIndex {
+private nonisolated struct GTFSCatalog: Codable {
+    let archiveDate: Date
+    let lines: [T2CLine]
+    let stations: [NearbyStation]
+    let validators: GTFSValidators?
+}
+
+private nonisolated struct GTFSValidators: Codable {
+    let resource: URL
+    let etag: String?
+    let lastModified: String?
+}
+
+private struct GTFSIndex: Sendable {
 
     let stations: [NearbyStation]
 
@@ -2120,9 +2974,60 @@ private struct GTFSIndex {
 
     let scheduledDeparturesByStopAndRoute:
         [String: [GTFSScheduledDeparture]]
+    let journeyTrips: [String: GTFSTripSchedule]
+    let boardings: [String: [GTFSBoarding]]
+    let calendarText: String
+    let calendarDatesText: String
 }
 
-private struct TripInfo {
+private struct GTFSRouteData {
+    let stops: [String: [T2CStop]]
+    let departures: [String: [GTFSScheduledDeparture]]
+    let journeyTrips: [String: GTFSTripSchedule]
+    let boardings: [String: [GTFSBoarding]]
+    let routesByStop: [String: Set<String>]
+}
+
+private struct GTFSTripSchedule: Sendable {
+    let info: TripInfo
+    let stops: [GTFSTripStop]
+}
+
+private struct GTFSTripStop: Sendable {
+    let stopID: String
+    let sequence: Int
+    let arrival: TimeInterval?
+    let departure: TimeInterval?
+    let canBoard: Bool
+    let canAlight: Bool
+}
+
+private nonisolated struct GTFSBoarding: Hashable, Sendable {
+    let tripID: String
+    let stopIndex: Int
+    let departure: TimeInterval
+}
+
+private nonisolated struct JourneyRunKey: Hashable, Codable {
+    let tripID: String
+    let serviceStart: Date
+}
+
+private struct JourneyTripUpdate {
+    let timestamp: Date
+    var unavailable = false
+    var skippedStops: Set<Int> = []
+    var arrivals: [Int: Date] = [:]
+    var departures: [Int: Date] = [:]
+}
+
+private nonisolated struct JourneyOccurrence: Hashable {
+    let boarding: GTFSBoarding
+    let serviceStart: Date
+    let departureAt: Date
+}
+
+private struct TripInfo: Sendable {
 
     let routeID: String
     let serviceID: String
@@ -2143,7 +3048,8 @@ struct T2CLineShape: Identifiable, Sendable {
     let points: [T2CShapePoint]
 }
 
-private struct GTFSScheduledDeparture {
+private struct GTFSScheduledDeparture: Sendable {
+    let tripID: String
     let destination: String
     let dueAt: Date
 }
@@ -2159,9 +3065,8 @@ private struct StopSequence {
     let directionName: String
 }
 
-private struct JourneyPattern {
+private nonisolated struct JourneyPattern: Hashable {
     let lineID: String
-    let direction: String
     let stationIDs: [String]
 }
 
@@ -2169,26 +3074,59 @@ private struct JourneyCandidateLeg {
     let line: T2CLine
     let origin: NearbyStation
     let destination: NearbyStation
+    let walkBefore: T2CWalkingSegment?
+}
+
+private nonisolated struct JourneyRide {
+    let candidate: JourneyCandidateLeg
+    let tripID: String
+    let boarding: StationPlatform
+    let alighting: StationPlatform
     let stations: [NearbyStation]
     let direction: String
     let stopCount: Int
-    let walkBefore: T2CWalkingSegment?
+    let departureAt: Date
+    let arrivalAt: Date
+    let arrivalSource: T2CArrivalSource
+    let realtimeReceivedAt: Date?
+    let arrivalRealtimeAt: Date?
+
+    var readyAfterArrival: Date {
+        arrivalAt.addingTimeInterval(arrivalSource == .estimated ? 300 : 180)
+    }
+
+    func leg(walk: T2CWalkingSegment?, transferBuffer: TimeInterval?) -> T2CJourneyLeg {
+        T2CJourneyLeg(
+            id: "\(tripID)|\(boarding.id)|\(alighting.id)|\(Int(departureAt.timeIntervalSince1970))",
+            line: candidate.line, origin: candidate.origin, destination: candidate.destination,
+            stations: stations, direction: direction, stopCount: stopCount, departureAt: departureAt,
+            arrivalAt: arrivalAt, isRealtime: realtimeReceivedAt != nil, transferBuffer: transferBuffer,
+            walkBefore: walk, realtimeReceivedAt: realtimeReceivedAt, arrivalSource: arrivalSource,
+            arrivalRealtimeAt: arrivalRealtimeAt
+        )
+    }
+}
+
+private struct JourneyPath {
+    let lastRide: JourneyRide
+    let legs: [T2CJourneyLeg]
 }
 
 private struct JourneyDepartureCache {
     let loadedAt: Date
     let departures: [T2CDeparture]
+    let issue: T2CTimetableIssue?
 }
 
 // MARK: - Dataset
 
-private struct DatasetMetadata: Decodable {
+private nonisolated struct DatasetMetadata: Decodable {
 
     let resources:
         [DatasetResource]
 }
 
-private struct DatasetResource: Decodable {
+private nonisolated struct DatasetResource: Decodable {
 
     let title: String?
     let format: String?
@@ -2199,9 +3137,20 @@ private struct DatasetResource: Decodable {
     let url: String?
 }
 
+private nonisolated struct TimetableSnapshot: Codable {
+    let receivedAt: Date
+    let result: T2CTimetableResult
+}
+
 // MARK: - API QR T2C
 
-private struct RawTimetableResponse: Decodable {
+private struct RawTimetablePayload: Sendable {
+    let response: RawTimetableResponse
+    let loadedAt: Date
+    let dataDate: Date
+}
+
+private nonisolated struct RawTimetableResponse: Decodable, Sendable {
 
     let timetable:
         RawTimetableContainer?
@@ -2219,7 +3168,7 @@ private struct RawTimetableResponse: Decodable {
     }
 }
 
-private struct RawReferentialLine: Decodable {
+private nonisolated struct RawReferentialLine: Decodable, Sendable {
     let lineID: String
     let shortName: String
 
@@ -2229,13 +3178,14 @@ private struct RawReferentialLine: Decodable {
     }
 }
 
-private struct RawTimetableContainer: Decodable {
+private nonisolated struct RawTimetableContainer: Decodable, Sendable {
 
     let timetable:
         [RawDeparture]?
 }
 
-private struct RawDeparture: Decodable {
+private nonisolated struct RawDeparture: Decodable, Sendable {
+    let tripID: String?
 
     let datetime: String?
     let datetimeEstimated: String?
@@ -2255,6 +3205,7 @@ private struct RawDeparture: Decodable {
         CodingKey {
 
         case datetime
+        case tripID = "trip_id"
 
         case datetimeEstimated =
             "datetime_estimated"
@@ -2282,6 +3233,8 @@ private struct RawDeparture: Decodable {
                 keyedBy:
                     CodingKeys.self
             )
+
+        tripID = try? container.decode(String.self, forKey: .tripID)
 
         datetime =
             try? container.decode(
@@ -2381,8 +3334,8 @@ private struct RawDeparture: Decodable {
     }
 }
 
-private struct RawInfoMessage:
-    Decodable {
+private nonisolated struct RawInfoMessage:
+    Decodable, Sendable {
 
     let id: String?
 
@@ -2514,6 +3467,7 @@ enum T2CServiceError:
     )
 
     case invalidGTFS
+    case noScheduledService
 
     var errorDescription:
         String? {
@@ -2541,6 +3495,10 @@ enum T2CServiceError:
         case .invalidGTFS:
 
             return "Les données GTFS T2C sont invalides."
+
+        case .noScheduledService:
+
+            return "Aucun calendrier T2C disponible autour de la date choisie."
         }
     }
 }

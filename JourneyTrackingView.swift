@@ -4,9 +4,37 @@ import Combine
 import UserNotifications
 import UIKit
 
+@MainActor
+final class JourneyTrackingSession: ObservableObject {
+    static let shared = JourneyTrackingSession()
+
+    @Published private(set) var activeTracker: JourneyTracker?
+
+    private init() {}
+
+    func start(_ tracker: JourneyTracker) {
+        if let current = activeTracker, current !== tracker {
+            current.onTrackingEnded = nil
+            current.stop()
+        }
+        activeTracker = tracker
+        tracker.onTrackingEnded = { [weak self, weak tracker] in
+            guard let self, let tracker, self.activeTracker === tracker else { return }
+            self.activeTracker = nil
+        }
+        tracker.start()
+    }
+
+    func stop(_ tracker: JourneyTracker) {
+        tracker.stop()
+        if activeTracker === tracker { activeTracker = nil }
+    }
+}
+
 struct JourneyTrackingView: View {
     let journey: T2CJourney
     @StateObject private var tracker: JourneyTracker
+    @ObservedObject private var trackingSession = JourneyTrackingSession.shared
     @State private var currentDate = Date()
 
     private var isExpired: Bool {
@@ -16,6 +44,11 @@ struct JourneyTrackingView: View {
     init(journey: T2CJourney) {
         self.journey = journey
         _tracker = StateObject(wrappedValue: JourneyTracker(journey: journey))
+    }
+
+    init(tracker: JourneyTracker) {
+        self.journey = tracker.journey
+        _tracker = StateObject(wrappedValue: tracker)
     }
 
     var body: some View {
@@ -42,6 +75,10 @@ struct JourneyTrackingView: View {
                         )
                     }
                 } else {
+                    if let locationError = tracker.locationError {
+                        Label(locationError, systemImage: "location.slash")
+                            .foregroundStyle(.secondary)
+                    }
                     overview
                 }
             }
@@ -54,7 +91,7 @@ struct JourneyTrackingView: View {
         .background(Color(uiColor: .systemBackground))
         .safeAreaInset(edge: .bottom) {
             if !tracker.isTracking && !isExpired {
-                Button { tracker.start() } label: {
+                Button { trackingSession.start(tracker) } label: {
                     Label("Démarrer le suivi", systemImage: "location.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
@@ -62,6 +99,7 @@ struct JourneyTrackingView: View {
                         .foregroundStyle(.white)
                         .background(Color(hex: "C60024"), in: Capsule())
                 }
+                .disabled(tracker.waitingForLocationPermission)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
                 .background(.ultraThinMaterial)
@@ -70,7 +108,7 @@ struct JourneyTrackingView: View {
         .toolbar {
             if tracker.isTracking {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Arrêter") { tracker.stop() }
+                    Button("Arrêter") { trackingSession.stop(tracker) }
                 }
             }
         }
@@ -120,6 +158,11 @@ struct JourneyTrackingView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                 }
+                if leg.isRealtime && !leg.hasFreshPrediction(at: currentDate) {
+                    Label("Horaire du départ non actualisé", systemImage: "clock.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 JourneyStopThermometer(leg: leg, currentStopIndex: nil, tracking: false)
             }
         }
@@ -157,7 +200,7 @@ private struct JourneyStopThermometer: View {
                 }
             }
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(leg.stations.enumerated()), id: \.element.id) { index, station in
+                ForEach(Array(leg.stations.enumerated()), id: \.offset) { index, station in
                     let reached = currentStopIndex.map { index <= $0 } ?? false
                     HStack(alignment: .top, spacing: 15) {
                         VStack(spacing: 0) {
@@ -200,6 +243,8 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
 
     @Published private(set) var journey: T2CJourney
     @Published private(set) var isTracking = false
+    @Published private(set) var waitingForLocationPermission = false
+    @Published private(set) var locationError: String?
     @Published private(set) var currentLegIndex = 0
     @Published private(set) var currentStopIndex = 0
     @Published private(set) var phase: Phase = .waiting
@@ -212,6 +257,7 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
     private var recalculating = false
     private var lastOnRouteAt: Date?
     private let liveActivity = JourneyLiveActivityController()
+    var onTrackingEnded: (() -> Void)?
 
     init(journey: T2CJourney) {
         self.journey = journey
@@ -251,47 +297,66 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
         }
         let remaining = max(leg.stations.count - currentStopIndex - 1, 0)
         if phase == .waiting {
-            let minutes = max(Int(ceil(leg.departureAt.timeIntervalSinceNow / 60)), 0)
+            let minutes = Int(ceil(leg.departureAt.timeIntervalSinceNow / 60))
+            if minutes <= 0 {
+                return "Direction \(leg.direction) · heure de départ dépassée"
+            }
+            if leg.isRealtime && !leg.hasFreshPrediction(at: .now) {
+                return "Direction \(leg.direction) · horaire non actualisé"
+            }
             return "Direction \(leg.direction) · départ dans \(minutes) min"
         }
         return remaining == 0 ? "Descendez à \(leg.destination.name)" : "\(remaining) arrêt\(remaining > 1 ? "s" : "") avant \(leg.destination.name)"
     }
 
     func start() {
-        guard !isTracking else { return }
-        isTracking = true
-        updateLiveActivity(startIfNeeded: true)
-        Task { try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
-        configureAuthorization()
-    }
-
-    func stop() {
-        manager.stopUpdatingLocation()
-        isTracking = false
-        liveActivity.cancel()
-    }
-
-    private func configureAuthorization() {
+        guard !isTracking, !waitingForLocationPermission else { return }
+        locationError = nil
         switch manager.authorizationStatus {
         case .notDetermined:
+            waitingForLocationPermission = true
             manager.requestWhenInUseAuthorization()
-        case .authorizedWhenInUse:
-            manager.requestAlwaysAuthorization()
-            beginUpdates()
-        case .authorizedAlways:
-            beginUpdates()
+        case .authorizedWhenInUse, .authorizedAlways:
+            startAuthorizedTracking()
         default:
-            beginUpdates()
+            locationUnavailable()
         }
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    private func startAuthorizedTracking() {
+        waitingForLocationPermission = false
+        isTracking = true
+        beginUpdates()
+        updateLiveActivity(startIfNeeded: true)
+        Task { try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
         if manager.authorizationStatus == .authorizedWhenInUse {
             manager.requestAlwaysAuthorization()
         }
-        if manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse {
-            beginUpdates()
+    }
+
+    func stop() {
+        waitingForLocationPermission = false
+        manager.stopUpdatingLocation()
+        isTracking = false
+        liveActivity.cancel()
+        onTrackingEnded?()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard waitingForLocationPermission || isTracking else { return }
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways:
+            if waitingForLocationPermission { startAuthorizedTracking() }
+        case .denied, .restricted:
+            locationUnavailable()
+        default:
+            break
         }
+    }
+
+    private func locationUnavailable() {
+        locationError = "Le suivi automatique nécessite la localisation. Vous pouvez consulter les étapes du trajet ici."
+        stop()
     }
 
     private func beginUpdates() {
@@ -308,7 +373,10 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
         process(location)
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if let locationError = error as? CLError, locationError.code == .locationUnknown { return }
+        if isTracking || waitingForLocationPermission { locationUnavailable() }
+    }
 
     func checkExpiration(at date: Date = .now) {
         guard isTracking, phase != .completed else { return }
@@ -322,6 +390,7 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
         manager.stopUpdatingLocation()
         isTracking = false
         liveActivity.cancel()
+        onTrackingEnded?()
     }
 
     private func process(_ location: CLLocation) {
@@ -333,6 +402,7 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
                 notify(title: "Vous êtes arrivé à \(walk.destination.name)", body: "Trajet à pied terminé.", id: "walking-arrival")
                 manager.stopUpdatingLocation()
                 isTracking = false
+                onTrackingEnded?()
             }
             return
         }
@@ -347,12 +417,28 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
             walkingDistanceRemaining = nil
         }
         let distances = leg.stations.map { distance(from: location, to: $0) }
-        guard let candidate = distances.enumerated().min(by: { $0.element < $1.element }), candidate.element < 180 else {
+        let lastIndex = leg.stations.count - 1
+        let candidateRange: ClosedRange<Int>
+        if phase == .onBoard {
+            // À bord, seul l'arrêt suivant peut faire avancer le suivi.
+            candidateRange = currentStopIndex...min(currentStopIndex + 1, lastIndex)
+        } else {
+            // Permet de commencer un suivi alors que le trajet a déjà débuté.
+            candidateRange = currentStopIndex...lastIndex
+        }
+        guard let candidate = candidateRange
+            .map({ (offset: $0, distance: distances[$0]) })
+            .min(by: { $0.distance < $1.distance }) else { return }
+
+        if candidate.distance < 180 { lastOnRouteAt = .now }
+
+        // La progression se produit dans la zone réelle de l'arrêt, pas dès
+        // que celui-ci devient simplement plus proche que le précédent.
+        let arrivalRadius = min(max(60 + location.horizontalAccuracy, 60), 90)
+        guard candidate.distance <= arrivalRadius else {
             checkMissedConnection()
             return
         }
-        lastOnRouteAt = .now
-
         if distances[0] < 140 { visitedOrigin = true }
         if candidate.offset >= currentStopIndex { currentStopIndex = candidate.offset }
 
@@ -392,6 +478,8 @@ final class JourneyTracker: NSObject, ObservableObject, CLLocationManagerDelegat
             )
             liveActivity.end(finalStop: destination)
             manager.stopUpdatingLocation()
+            isTracking = false
+            onTrackingEnded?()
             return
         }
         currentLegIndex += 1
